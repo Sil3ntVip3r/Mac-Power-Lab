@@ -1,4 +1,4 @@
-# Build MacPowerLab v1.4.0 on macOS
+# Build MacPowerLab v1.5.0 on macOS
 
 ## Recommended
 

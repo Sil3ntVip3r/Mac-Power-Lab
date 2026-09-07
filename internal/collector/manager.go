@@ -27,29 +27,55 @@ import (
 type Manager struct {
 	cfg config.Config
 
-	lifecycle         sync.Mutex
-	stateMu           sync.Mutex
-	mu                sync.RWMutex
-	session           model.Session
-	latest            *model.PowerSample
-	latestPM          PowermetricsSnapshot
-	latestProcesses   []model.ProcessActivity
-	latestProcessesAt time.Time
-	processStatus     string
-	phase             string
-	seq               uint64
-	store             *store.SessionStore
-	attr              *attribution.Attributor
-	cancel            context.CancelFunc
-	terminated        bool
-	done              chan struct{}
-	samples           chan model.PowerSample
-	errs              chan error
-	tempHistory       []tempPoint
-	previousSource    string
-	previousState     string
-	cadence           *cadenceState
+	lifecycle                   sync.Mutex
+	stateMu                     sync.Mutex
+	continuityMu                sync.Mutex
+	mu                          sync.RWMutex
+	session                     model.Session
+	latest                      *model.PowerSample
+	latestPM                    PowermetricsSnapshot
+	latestProcesses             []model.ProcessActivity
+	latestProcessesAt           time.Time
+	processStatus               string
+	phase                       string
+	seq                         uint64
+	store                       *store.SessionStore
+	attr                        *attribution.Attributor
+	cancel                      context.CancelFunc
+	started                     bool
+	terminated                  bool
+	terminalErr                 error
+	closeStore                  func(*store.SessionStore) error
+	done                        chan struct{}
+	samples                     chan model.PowerSample
+	errs                        chan error
+	tempHistory                 []tempPoint
+	previousSource              string
+	previousState               string
+	batteryContinuityGeneration uint64
+	batteryContinuityRecorded   uint64
+	batteryContinuityOffered    uint64
+	cadence                     *cadenceState
+	buildSession                sessionBuilder
+	startPowermetrics           powermetricsStarter
+	startBattery                batterySamplerStarter
 }
+
+type sessionBuilder func(
+	context.Context,
+	config.Config,
+	map[string]string,
+) model.Session
+
+type powermetricsStarter func(
+	context.Context,
+	time.Duration,
+) (<-chan PowermetricsSnapshot, <-chan error)
+
+type batterySamplerStarter func(
+	context.Context,
+	time.Duration,
+) (<-chan BatterySnapshot, <-chan error)
 
 type tempPoint struct {
 	t time.Time
@@ -57,6 +83,21 @@ type tempPoint struct {
 }
 
 const minimumSensorFreshness = 5 * time.Second
+
+const (
+	staleBatteryWarning                  = "AppleSmartBattery sample stale; displaying the last fresh measurement"
+	powermetricsUnavailableWarning       = "powermetrics unavailable; component/app estimates limited"
+	processAttributionUnavailableWarning = "process attribution unavailable"
+)
+
+type batteryEmissionState struct {
+	latest                  BatterySnapshot
+	receivedAt              time.Time
+	haveBattery             bool
+	stale                   bool
+	resetAttributionPending bool
+	lastFresh               *model.PowerSample
+}
 
 func sensorFresh(now, collectedAt time.Time, interval time.Duration) bool {
 	if collectedAt.IsZero() {
@@ -68,6 +109,78 @@ func sensorFresh(now, collectedAt time.Time, interval time.Duration) bool {
 	}
 	age := now.Sub(collectedAt)
 	return age >= 0 && age <= window
+}
+
+func (m *Manager) markBatteryContinuityGap() {
+	m.continuityMu.Lock()
+	m.batteryContinuityGeneration++
+	m.continuityMu.Unlock()
+}
+
+func (m *Manager) acknowledgeFlushedBatteryContinuityLocked(written bool) {
+	if !written || m.batteryContinuityOffered == 0 {
+		return
+	}
+	if m.batteryContinuityOffered > m.batteryContinuityRecorded {
+		m.batteryContinuityRecorded = m.batteryContinuityOffered
+	}
+	m.batteryContinuityOffered = 0
+}
+
+func (m *Manager) recordBatteryReceipt(
+	state *batteryEmissionState,
+	snapshot BatterySnapshot,
+	receivedAt time.Time,
+	batteryInterval time.Duration,
+) (first, recovered bool) {
+	if state == nil {
+		return false, false
+	}
+	first = !state.haveBattery
+	receiptGap := !first && !sensorFresh(receivedAt, state.receivedAt, batteryInterval)
+	if receiptGap && !state.resetAttributionPending {
+		state.resetAttributionPending = true
+		m.markBatteryContinuityGap()
+	}
+	recovered = state.stale || receiptGap
+	state.latest = snapshot
+	state.receivedAt = receivedAt
+	state.haveBattery = true
+	return first, recovered
+}
+
+func (m *Manager) finishRun() {
+	m.mu.RLock()
+	st := m.store
+	closeStore := m.closeStore
+	m.mu.RUnlock()
+
+	var terminalErr error
+	if st != nil {
+		if closeStore == nil {
+			closeStore = func(value *store.SessionStore) error { return value.Close() }
+		}
+		if err := closeStore(st); err != nil {
+			terminalErr = fmt.Errorf("close session store: %w", err)
+			select {
+			case m.errs <- terminalErr:
+			default:
+			}
+		}
+	}
+
+	// A started manager remains waitable until storage is closed and the final
+	// close error is published.  In particular, do not use a cleared cancel
+	// function as a proxy for completion: Stop may race with natural shutdown.
+	m.mu.Lock()
+	m.terminalErr = terminalErr
+	m.cancel = nil
+	m.terminated = true
+	m.mu.Unlock()
+
+	close(m.samples)
+	close(m.errs)
+	close(m.done)
 }
 
 // NewManager validates configuration without starting privileged collectors.
@@ -83,10 +196,21 @@ func NewManager(cfg config.Config) (*Manager, error) {
 		cfg:           cfg,
 		attr:          attribution.New(cfg.TopApps),
 		processStatus: processStatus,
-		done:          make(chan struct{}),
-		samples:       make(chan model.PowerSample, 1),
-		errs:          make(chan error, 32),
-		cadence:       newCadenceState(cfg.Runtime),
+		closeStore: func(st *store.SessionStore) error {
+			return st.Close()
+		},
+		startPowermetrics: func(ctx context.Context, interval time.Duration) (
+			<-chan PowermetricsSnapshot,
+			<-chan error,
+		) {
+			return NewPowermetricsCollector(interval).Start(ctx)
+		},
+		startBattery: startBatterySampler,
+		buildSession: buildSession,
+		done:         make(chan struct{}),
+		samples:      make(chan model.PowerSample, 1),
+		errs:         make(chan error, 32),
+		cadence:      newCadenceState(cfg.Runtime),
 	}, nil
 }
 
@@ -119,8 +243,15 @@ func (m *Manager) Start(parent context.Context, metadata map[string]string) erro
 	if err := m.cfg.Prepare(); err != nil {
 		return fmt.Errorf("prepare monitor configuration: %w", err)
 	}
+	if err := parent.Err(); err != nil {
+		return fmt.Errorf("monitor parent context ended during configuration preparation: %w", err)
+	}
 	ctx, cancel := context.WithCancel(parent)
-	session := buildSession(ctx, m.cfg, metadata)
+	build := m.buildSession
+	if build == nil {
+		build = buildSession
+	}
+	session := build(ctx, m.cfg, metadata)
 	st, err := store.NewSessionWithOptions(
 		m.cfg.DataDir,
 		session,
@@ -133,11 +264,27 @@ func (m *Manager) Start(parent context.Context, metadata map[string]string) erro
 		cancel()
 		return fmt.Errorf("create monitor session: %w", err)
 	}
+	if err := parent.Err(); err != nil {
+		cancel()
+		closeStore := m.closeStore
+		if closeStore == nil {
+			closeStore = func(value *store.SessionStore) error { return value.Close() }
+		}
+		closeErr := closeStore(st)
+		if closeErr != nil {
+			closeErr = fmt.Errorf("close canceled monitor session store: %w", closeErr)
+		}
+		return errors.Join(
+			fmt.Errorf("monitor parent context ended during session startup: %w", err),
+			closeErr,
+		)
+	}
 
 	m.mu.Lock()
 	m.session = st.Session
 	m.store = st
 	m.cancel = cancel
+	m.started = true
 	m.mu.Unlock()
 
 	go m.run(ctx)
@@ -159,31 +306,6 @@ func (m *Manager) run(ctx context.Context) {
 		}()
 	}
 
-	defer func() {
-		// Process collectors can still report errors or update latestProcesses.
-		// Wait before closing public channels and the session store.
-		processWG.Wait()
-		auxiliaryWG.Wait()
-
-		m.mu.Lock()
-		st := m.store
-		m.cancel = nil
-		m.terminated = true
-		m.mu.Unlock()
-
-		if st != nil {
-			if err := st.Close(); err != nil {
-				select {
-				case m.errs <- fmt.Errorf("close session store: %w", err):
-				default:
-				}
-			}
-		}
-		close(m.samples)
-		close(m.errs)
-		close(m.done)
-	}()
-
 	pmInterval := time.Duration(m.cfg.Runtime.PowermetricsMS) * time.Millisecond
 	processInterval := time.Duration(m.cfg.Runtime.AppAttributionMS) * time.Millisecond
 	uiRefreshInterval := time.Duration(m.cfg.Runtime.UIRefreshMS) * time.Millisecond
@@ -191,9 +313,33 @@ func (m *Manager) run(ctx context.Context) {
 	loggingEnabled := m.cfg.Runtime.LoggingEnabled
 	logInterval := time.Duration(m.cfg.Runtime.LogIntervalMS) * time.Millisecond
 
-	pm := NewPowermetricsCollector(pmInterval)
-	pmCh, pmErr := pm.Start(ctx)
-	batteryCh, batteryErr := startBatterySampler(ctx, batteryInterval)
+	startPowermetrics := m.startPowermetrics
+	if startPowermetrics == nil {
+		startPowermetrics = func(ctx context.Context, interval time.Duration) (
+			<-chan PowermetricsSnapshot,
+			<-chan error,
+		) {
+			return NewPowermetricsCollector(interval).Start(ctx)
+		}
+	}
+	startBattery := m.startBattery
+	if startBattery == nil {
+		startBattery = startBatterySampler
+	}
+	pmCh, pmErr := startPowermetrics(ctx, pmInterval)
+	batteryCh, batteryErr := startBattery(ctx, batteryInterval)
+
+	defer func() {
+		// The sampler goroutines own privileged or external subprocesses. Do not
+		// publish terminal completion or close the store until both producers have
+		// closed every channel after cancellation.
+		waitForSamplerShutdown(pmCh, pmErr, batteryCh, batteryErr)
+		// Process collectors can still report errors or update latestProcesses.
+		// Wait before closing public channels and the session store.
+		processWG.Wait()
+		auxiliaryWG.Wait()
+		m.finishRun()
+	}()
 
 	processTicker := time.NewTicker(processInterval)
 	defer processTicker.Stop()
@@ -264,53 +410,19 @@ func (m *Manager) run(ctx context.Context) {
 		}()
 	}
 
-	var latestBattery BatterySnapshot
-	haveBattery := false
+	batteryState := batteryEmissionState{}
 	emitSample := func(now time.Time, publishLive, persistNow bool) {
-		if !haveBattery {
-			return
-		}
-		m.mu.RLock()
-		pmSnap := m.latestPM
-		phase := m.phase
-		session := m.session
-		processesAt := m.latestProcessesAt
-		processStatus := m.processStatus
-		processes := append([]model.ProcessActivity(nil), m.latestProcesses...)
-		m.mu.RUnlock()
-
-		if !sensorFresh(now, pmSnap.Timestamp, pmInterval) {
-			pmSnap = PowermetricsSnapshot{Status: "stale"}
-		}
-		if !sensorFresh(now, processesAt, processInterval) {
-			processes = nil
-			if processStatus != "unavailable" && processStatus != "disabled" {
-				processStatus = "stale"
-			}
-		}
-		statuses := make(map[string]string, len(latestBattery.Diagnostics.Status)+2)
-		for key, value := range latestBattery.Diagnostics.Status {
-			statuses[key] = value
-		}
-		statuses["powermetrics"] = pmSnap.Status
-		statuses["process_attribution"] = processStatus
-
-		sample := m.compose(
-			now, session.ID, phase,
-			latestBattery.Battery, latestBattery.Adapter,
-			pmSnap, processes, statuses, latestBattery.Diagnostics.Warnings,
+		m.emitCurrentSample(
+			ctx,
+			&batteryState,
+			now,
+			batteryInterval,
+			pmInterval,
+			processInterval,
+			loggingEnabled,
+			publishLive,
+			persistNow,
 		)
-		if loggingEnabled {
-			if err := m.persist(sample, persistNow); err != nil {
-				m.emitError(err)
-			} else if persistNow {
-				m.cadence.observeLog(now)
-			}
-		}
-		if publishLive {
-			replaced := publishLatestSample(ctx, m.samples, sample)
-			m.cadence.observeUI(now, replaced)
-		}
 	}
 
 	// Live publication and durable sampling have independent deadlines. The
@@ -375,14 +487,25 @@ func (m *Manager) run(ctx context.Context) {
 				batteryCh = nil
 				continue
 			}
-			first := !haveBattery
-			latestBattery = snapshot
-			haveBattery = true
-			m.cadence.observeBattery(time.Now())
+			receivedAt := time.Now()
+			first, recovered := m.recordBatteryReceipt(
+				&batteryState,
+				snapshot,
+				receivedAt,
+				batteryInterval,
+			)
+			m.cadence.observeBattery(receivedAt)
 			if first {
-				now := time.Now()
-				emitSample(now, true, loggingEnabled)
-				startSampleSchedule(now)
+				emitSample(receivedAt, true, loggingEnabled)
+				startSampleSchedule(receivedAt)
+			} else if recovered {
+				// Resume live publication immediately after a successful mandatory
+				// battery collection instead of waiting for the next UI deadline.
+				emitSample(receivedAt, true, false)
+				if !batteryState.stale {
+					nextLive = receivedAt.Add(uiRefreshInterval)
+					resetSampleTimer()
+				}
 			}
 		case err, ok := <-batteryErr:
 			if !ok {
@@ -420,6 +543,232 @@ func (m *Manager) run(ctx context.Context) {
 			resetSampleTimer()
 		}
 	}
+}
+
+func waitForSamplerShutdown(
+	pmCh <-chan PowermetricsSnapshot,
+	pmErr <-chan error,
+	batteryCh <-chan BatterySnapshot,
+	batteryErr <-chan error,
+) {
+	for pmCh != nil || pmErr != nil || batteryCh != nil || batteryErr != nil {
+		select {
+		case _, ok := <-pmCh:
+			if !ok {
+				pmCh = nil
+			}
+		case _, ok := <-pmErr:
+			if !ok {
+				pmErr = nil
+			}
+		case _, ok := <-batteryCh:
+			if !ok {
+				batteryCh = nil
+			}
+		case _, ok := <-batteryErr:
+			if !ok {
+				batteryErr = nil
+			}
+		}
+	}
+}
+
+func (m *Manager) emitCurrentSample(
+	ctx context.Context,
+	batteryState *batteryEmissionState,
+	now time.Time,
+	batteryInterval time.Duration,
+	pmInterval time.Duration,
+	processInterval time.Duration,
+	loggingEnabled bool,
+	publishLive bool,
+	persistNow bool,
+) {
+	if batteryState == nil || !batteryState.haveBattery {
+		return
+	}
+
+	if !sensorFresh(now, batteryState.receivedAt, batteryInterval) {
+		if !batteryState.stale {
+			batteryState.stale = true
+			if !batteryState.resetAttributionPending {
+				batteryState.resetAttributionPending = true
+				m.markBatteryContinuityGap()
+			}
+			m.emitError(fmt.Errorf(
+				"AppleSmartBattery sample became stale; last successful collection was %s",
+				batteryState.latest.Battery.CollectedAt.Format(time.RFC3339Nano),
+			))
+		}
+		if batteryState.lastFresh == nil {
+			return
+		}
+
+		// A stale live view deliberately keeps the last measurement timestamp and
+		// sequence.  It is never offered to persistence or the attribution model,
+		// so a failed mandatory collector cannot manufacture fresh observations.
+		staleSample := clonePowerSample(batteryState.lastFresh)
+		if staleSample.CollectorStatus == nil {
+			staleSample.CollectorStatus = make(map[string]string, 3)
+		}
+		staleSample.CollectorStatus["apple_smart_battery"] = "stale"
+		pmSnap, processes, processStatus := m.currentAuxiliaryState(
+			now,
+			pmInterval,
+			processInterval,
+		)
+		staleSample.CollectorStatus["powermetrics"] = pmSnap.Status
+		staleSample.CollectorStatus["process_attribution"] = processStatus
+		staleSample.Warnings = removeStrings(
+			staleSample.Warnings,
+			powermetricsUnavailableWarning,
+			processAttributionUnavailableWarning,
+		)
+		for _, warning := range warningsFor(
+			model.BatterySample{},
+			model.AdapterSample{},
+			model.ThermalSample{},
+			pmSnap,
+			processes,
+			m.cfg.AppAttribution,
+		) {
+			staleSample.Warnings = appendUniqueString(staleSample.Warnings, warning)
+		}
+		staleSample.Warnings = appendUniqueString(staleSample.Warnings, staleBatteryWarning)
+
+		m.mu.Lock()
+		m.latest = clonePowerSample(staleSample)
+		m.mu.Unlock()
+		if publishLive {
+			replaced := publishLatestSample(ctx, m.samples, *staleSample)
+			m.cadence.observeUI(now, replaced)
+		}
+		return
+	}
+
+	batteryState.stale = false
+
+	pmSnap, processes, processStatus := m.currentAuxiliaryState(
+		now,
+		pmInterval,
+		processInterval,
+	)
+	m.mu.RLock()
+	phase := m.phase
+	session := m.session
+	m.mu.RUnlock()
+	statuses := make(map[string]string, len(batteryState.latest.Diagnostics.Status)+2)
+	for key, value := range batteryState.latest.Diagnostics.Status {
+		statuses[key] = value
+	}
+	statuses["powermetrics"] = pmSnap.Status
+	statuses["process_attribution"] = processStatus
+
+	if batteryState.resetAttributionPending && m.cfg.AppAttribution && m.attr != nil {
+		// Advance the integrator without an observation before composing the
+		// recovered sample.  The unavailable interval must not accrue energy to
+		// either the old or the newly observed application activity.
+		m.attr.Observe(
+			now,
+			0,
+			batteryState.latest.Battery.PowerSource,
+			"unavailable",
+			model.ComponentSample{},
+			nil,
+		)
+	}
+	batteryState.resetAttributionPending = false
+
+	m.continuityMu.Lock()
+	continuityGeneration := uint64(0)
+	if m.batteryContinuityGeneration > m.batteryContinuityRecorded {
+		continuityGeneration = m.batteryContinuityGeneration
+		statuses[model.BatteryContinuityStatusKey] = model.BatteryContinuityGapBeforeSampleStatus
+	}
+
+	sample := m.compose(
+		now, session.ID, phase,
+		batteryState.latest.Battery, batteryState.latest.Adapter,
+		pmSnap, processes, statuses, batteryState.latest.Diagnostics.Warnings,
+	)
+	batteryState.lastFresh = clonePowerSample(&sample)
+	if loggingEnabled {
+		written, err := m.persistWithResult(sample, persistNow)
+		if continuityGeneration > 0 {
+			switch {
+			case written:
+				m.batteryContinuityRecorded = continuityGeneration
+				m.batteryContinuityOffered = 0
+			case err == nil && !persistNow:
+				m.batteryContinuityOffered = continuityGeneration
+			}
+		}
+		if err != nil {
+			m.emitError(err)
+		} else if persistNow {
+			m.cadence.observeLog(now)
+		}
+	}
+	if publishLive {
+		replaced := publishLatestSample(ctx, m.samples, sample)
+		m.cadence.observeUI(now, replaced)
+	}
+	if !loggingEnabled && publishLive && continuityGeneration > 0 {
+		// Live-only sessions have no durable sample stream. Report the boundary
+		// once in the first published recovery frame instead of repeating it.
+		m.batteryContinuityRecorded = continuityGeneration
+	}
+	m.continuityMu.Unlock()
+}
+
+func (m *Manager) currentAuxiliaryState(
+	now time.Time,
+	pmInterval time.Duration,
+	processInterval time.Duration,
+) (PowermetricsSnapshot, []model.ProcessActivity, string) {
+	m.mu.RLock()
+	pmSnap := m.latestPM
+	processesAt := m.latestProcessesAt
+	processStatus := m.processStatus
+	processes := append([]model.ProcessActivity(nil), m.latestProcesses...)
+	m.mu.RUnlock()
+
+	if !sensorFresh(now, pmSnap.Timestamp, pmInterval) {
+		pmSnap = PowermetricsSnapshot{Status: "stale"}
+	}
+	if !sensorFresh(now, processesAt, processInterval) {
+		processes = nil
+		if processStatus != "unavailable" && processStatus != "disabled" {
+			processStatus = "stale"
+		}
+	}
+	return pmSnap, processes, processStatus
+}
+
+func appendUniqueString(values []string, value string) []string {
+	for _, existing := range values {
+		if existing == value {
+			return values
+		}
+	}
+	return append(values, value)
+}
+
+func removeStrings(values []string, removed ...string) []string {
+	if len(values) == 0 || len(removed) == 0 {
+		return values
+	}
+	remove := make(map[string]struct{}, len(removed))
+	for _, value := range removed {
+		remove[value] = struct{}{}
+	}
+	kept := values[:0]
+	for _, value := range values {
+		if _, found := remove[value]; !found {
+			kept = append(kept, value)
+		}
+	}
+	return kept
 }
 
 func nextSampleDeadline(nextLive, nextLog time.Time, loggingEnabled bool) time.Time {
@@ -646,17 +995,17 @@ func (m *Manager) transitionEvents(
 	return events
 }
 
-func (m *Manager) persist(s model.PowerSample, durable bool) error {
+func (m *Manager) persistWithResult(s model.PowerSample, durable bool) (bool, error) {
 	m.mu.RLock()
 	st := m.store
 	m.mu.RUnlock()
 	if st == nil {
-		return errors.New("session store unavailable")
+		return false, errors.New("session store unavailable")
 	}
 	if durable {
-		return st.WriteSample(s)
+		return st.WriteSampleWithResult(s)
 	}
-	return st.OfferSample(s)
+	return false, st.OfferSample(s)
 }
 
 func (m *Manager) emitError(err error) {
@@ -691,23 +1040,49 @@ func (m *Manager) Stop(ctx context.Context) error {
 	defer m.lifecycle.Unlock()
 
 	m.mu.RLock()
+	started := m.started
 	cancel := m.cancel
 	done := m.done
 	m.mu.RUnlock()
-	if cancel == nil {
+	if !started {
 		return nil
 	}
-	cancel()
+	if cancel != nil {
+		cancel()
+	}
+
+	// Prefer the terminal result when shutdown already completed, including
+	// when the caller supplied an already-expired context.
 	select {
 	case <-done:
-		return nil
+		m.mu.RLock()
+		err := m.terminalErr
+		m.mu.RUnlock()
+		return err
+	default:
+	}
+	select {
+	case <-done:
+		m.mu.RLock()
+		err := m.terminalErr
+		m.mu.RUnlock()
+		return err
 	case <-ctx.Done():
+		select {
+		case <-done:
+			m.mu.RLock()
+			err := m.terminalErr
+			m.mu.RUnlock()
+			return err
+		default:
+		}
 		return fmt.Errorf("stop monitor: %w", ctx.Err())
 	}
 }
 
 func (m *Manager) Samples() <-chan model.PowerSample { return m.samples }
 func (m *Manager) Errors() <-chan error              { return m.errs }
+func (m *Manager) Done() <-chan struct{}             { return m.done }
 func (m *Manager) SetPhase(v string) {
 	m.mu.Lock()
 	m.phase = strings.TrimSpace(v)
@@ -756,6 +1131,13 @@ func (m *Manager) Snapshot() (store.SessionSnapshot, error) {
 	if st == nil {
 		return store.SessionSnapshot{}, errors.New("session store unavailable")
 	}
+	m.continuityMu.Lock()
+	defer m.continuityMu.Unlock()
+	written, err := st.FlushPendingSampleWithResult()
+	m.acknowledgeFlushedBatteryContinuityLocked(written)
+	if err != nil {
+		return store.SessionSnapshot{}, fmt.Errorf("flush pending session sample: %w", err)
+	}
 	return st.Snapshot()
 }
 
@@ -768,7 +1150,11 @@ func (m *Manager) FlushPending() error {
 	if st == nil {
 		return errors.New("session store unavailable")
 	}
-	return st.FlushPendingSample()
+	m.continuityMu.Lock()
+	defer m.continuityMu.Unlock()
+	written, err := st.FlushPendingSampleWithResult()
+	m.acknowledgeFlushedBatteryContinuityLocked(written)
+	return err
 }
 func (m *Manager) WriteTestRun(v model.TestRun) error {
 	m.mu.RLock()
@@ -780,51 +1166,183 @@ func (m *Manager) WriteTestRun(v model.TestRun) error {
 	return st.WriteTestRun(v)
 }
 
+// OneShotFieldAvailability records whether each parity-required field was
+// actually measured. Values may legitimately be zero.
+type OneShotFieldAvailability struct {
+	BatteryPercent      bool
+	NetBatteryWatts     bool
+	BatteryVoltageV     bool
+	BatteryCurrentA     bool
+	BatteryTemperatureC bool
+	AdapterWatts        bool
+	CPUPowerW           bool
+	GPUPowerW           bool
+}
+
+// OneShotSnapshot carries a stable sample plus internal measurement
+// availability. Availability is intentionally kept out of the v1 sample
+// schema.
+type OneShotSnapshot struct {
+	Sample       model.PowerSample
+	Availability OneShotFieldAvailability
+}
+
 // CollectOnce performs an isolated battery and powermetrics snapshot, useful
-// for sensor scans and parity checks.
+// for sensor scans. It preserves the existing compact API.
 func CollectOnce(ctx context.Context) (model.PowerSample, error) {
+	snapshot, err := CollectOnceDetailed(ctx)
+	return snapshot.Sample, err
+}
+
+// CollectOnceDetailed performs an isolated one-shot collection while
+// preserving explicit availability for parity validation.
+func CollectOnceDetailed(ctx context.Context) (OneShotSnapshot, error) {
+	if ctx == nil {
+		return OneShotSnapshot{}, errors.New("one-shot collector context must not be nil")
+	}
 	batterySnapshot, err := (BatteryCollector{}).CollectDetailed(ctx)
 	if err != nil {
-		return model.PowerSample{}, err
+		return OneShotSnapshot{}, err
 	}
-	battery := batterySnapshot.Battery
-	adapter := batterySnapshot.Adapter
 	pm := PowermetricsSnapshot{Timestamp: time.Now(), Status: "unavailable"}
+	pmWarning := "powermetrics one-shot collection requires macOS"
 	if runtime.GOOS == "darwin" {
-		collector := NewPowermetricsCollector(time.Second)
-		args := collector.commandArgs()
-		// Insert one-shot sample count before the remaining powermetrics flags.
-		args = append(args, "-n", "1")
-		if result, runErr := execx.Run(ctx, 32<<20, "/usr/bin/sudo", args...); runErr == nil {
-			if values, parseErr := plistx.ParseNUL(result.Stdout); parseErr == nil && len(values) > 0 {
-				if root, ok := values[len(values)-1].(map[string]any); ok {
-					pm = ParsePowermetrics(root)
-				}
-			}
+		pm, pmWarning, err = collectPowermetricsCandidates(
+			ctx,
+			NewPowermetricsCollector(time.Second).commandCandidates(),
+			execx.Run,
+		)
+		if err != nil {
+			return OneShotSnapshot{}, err
 		}
 	}
+	return composeOneShotSnapshot(batterySnapshot, pm, pmWarning), nil
+}
+
+type oneShotCommandRunner func(
+	context.Context,
+	int,
+	string,
+	...string,
+) (execx.Result, error)
+
+func collectPowermetricsCandidates(
+	ctx context.Context,
+	candidates [][]string,
+	run oneShotCommandRunner,
+) (PowermetricsSnapshot, string, error) {
+	if ctx == nil {
+		return PowermetricsSnapshot{}, "", errors.New("powermetrics one-shot context must not be nil")
+	}
+	if run == nil {
+		return PowermetricsSnapshot{}, "", errors.New("powermetrics one-shot runner must not be nil")
+	}
+	last := PowermetricsSnapshot{Timestamp: time.Now(), Status: "unavailable"}
+	sawInvalid := false
+	for _, candidate := range candidates {
+		args := make([]string, 0, len(candidate)+2)
+		// The first -n belongs to sudo. Insert the second pair immediately
+		// after the powermetrics executable so it unambiguously applies to
+		// powermetrics, independent of option-order parsing.
+		if len(candidate) >= 2 {
+			args = append(args, candidate[:2]...)
+			args = append(args, "-n", "1")
+			args = append(args, candidate[2:]...)
+		} else {
+			args = append(args, candidate...)
+			args = append(args, "-n", "1")
+		}
+		result, runErr := run(ctx, 32<<20, "/usr/bin/sudo", args...)
+		if runErr != nil {
+			if err := ctx.Err(); err != nil {
+				return PowermetricsSnapshot{}, "", err
+			}
+			continue
+		}
+		values, parseErr := plistx.ParseNUL(result.Stdout)
+		if parseErr != nil || len(values) == 0 {
+			sawInvalid = true
+			continue
+		}
+		// A multi-frame result is unexpected for -n 1. Treat only its newest
+		// value as authoritative, including when that value is not a dictionary;
+		// an older valid sample must never mask a malformed or invalid latest one.
+		root, ok := values[len(values)-1].(map[string]any)
+		if !ok {
+			sawInvalid = true
+			continue
+		}
+		last = ParsePowermetrics(root)
+		if last.Status == "ok" {
+			return last, "", nil
+		}
+		sawInvalid = true
+	}
+	if err := ctx.Err(); err != nil {
+		return PowermetricsSnapshot{}, "", err
+	}
+	if sawInvalid {
+		last.Status = "invalid"
+		return last, "powermetrics one-shot returned no valid CPU/GPU power sample", nil
+	}
+	return last, "powermetrics one-shot was unavailable for every sampler candidate", nil
+}
+
+func composeOneShotSample(
+	batterySnapshot BatterySnapshot,
+	pm PowermetricsSnapshot,
+	pmWarning string,
+) model.PowerSample {
+	battery := batterySnapshot.Battery
+	adapter := batterySnapshot.Adapter
 	total, source := primaryLoad(battery, pm.Components)
+	statuses := cloneStringMap(batterySnapshot.Diagnostics.Status)
+	if statuses == nil {
+		statuses = make(map[string]string, 1)
+	}
+	statuses["powermetrics"] = pm.Status
+	warnings := append([]string(nil), batterySnapshot.Diagnostics.Warnings...)
+	if strings.TrimSpace(pmWarning) != "" {
+		warnings = append(warnings, pmWarning)
+	}
 	return model.PowerSample{
 		Schema:            version.PowerSampleSchema,
 		Timestamp:         time.Now(),
 		Battery:           battery,
 		Adapter:           estimateAdapter(adapter, battery, total),
-		Components:        pm.Components,
+		Components:        cloneComponents(pm.Components),
 		Thermal:           pm.Thermal,
 		PrimaryLoadW:      total,
 		PrimaryLoadSource: source,
-	}, nil
+		CollectorStatus:   statuses,
+		Warnings:          warnings,
+	}
+}
+
+func composeOneShotSnapshot(
+	batterySnapshot BatterySnapshot,
+	pm PowermetricsSnapshot,
+	pmWarning string,
+) OneShotSnapshot {
+	powermetricsAvailable := pm.Status == "ok"
+	return OneShotSnapshot{
+		Sample: composeOneShotSample(batterySnapshot, pm, pmWarning),
+		Availability: OneShotFieldAvailability{
+			BatteryPercent:      batterySnapshot.Availability.Percent,
+			NetBatteryWatts:     batterySnapshot.Availability.NetWatts,
+			BatteryVoltageV:     batterySnapshot.Availability.VoltageV,
+			BatteryCurrentA:     batterySnapshot.Availability.CurrentA,
+			BatteryTemperatureC: batterySnapshot.Availability.TemperatureC,
+			AdapterWatts:        batterySnapshot.Availability.AdapterWatts,
+			CPUPowerW:           powermetricsAvailable,
+			GPUPowerW:           powermetricsAvailable,
+		},
+	}
 }
 
 func primaryLoad(b model.BatterySample, c model.ComponentSample) (float64, string) {
 	if b.PowerSource == "Battery Power" && b.NetWatts < -0.5 {
 		return math.Abs(b.NetWatts), "battery discharge watts"
-	}
-	if b.BMSSystemPowerW > 0 {
-		return b.BMSSystemPowerW, "BMS SystemPower"
-	}
-	if b.SystemEffectiveTotalLoadW > 0 {
-		return b.SystemEffectiveTotalLoadW, "PowerTelemetry SystemEffectiveTotalLoad"
 	}
 	if c.PackageWatts > 0 {
 		return c.PackageWatts, "powermetrics package estimate"
@@ -886,10 +1404,10 @@ func warningsFor(
 		warnings = append(warnings, "macOS thermal pressure: "+t.MacOSPressure)
 	}
 	if pm.Timestamp.IsZero() {
-		warnings = append(warnings, "powermetrics unavailable; component/app estimates limited")
+		warnings = append(warnings, powermetricsUnavailableWarning)
 	}
 	if appAttributionEnabled && len(processes) == 0 {
-		warnings = append(warnings, "process attribution unavailable")
+		warnings = append(warnings, processAttributionUnavailableWarning)
 	}
 	return warnings
 }

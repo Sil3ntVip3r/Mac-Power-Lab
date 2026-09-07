@@ -149,6 +149,14 @@ type AttributionResult struct {
 	Apps              []AppPower `json:"apps,omitempty"`
 }
 
+const (
+	// BatteryContinuityStatusKey marks the first sample recorded after a known
+	// mandatory-battery freshness gap. Consumers must not integrate the interval
+	// ending at a sample with BatteryContinuityGapBeforeSampleStatus.
+	BatteryContinuityStatusKey             = "apple_smart_battery_continuity"
+	BatteryContinuityGapBeforeSampleStatus = "gap-before-sample"
+)
+
 // PowerSample is the canonical timestamp-aligned monitoring record.
 type PowerSample struct {
 	Schema            string            `json:"schema"`

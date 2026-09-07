@@ -16,6 +16,11 @@ import (
 const (
 	maxNestingDepth = 128
 	maxValueNodes   = 1_000_000
+	maxNULSegments  = 10_000
+	// One-shot task attribution permits a single 32 MiB powermetrics result.
+	// Continuous collection applies its tighter 16 MiB frame limit while
+	// streaming, before this splitter is used.
+	maxNULFrameBytes = 32 << 20
 )
 
 type parser struct {
@@ -251,21 +256,52 @@ func (p *parser) parseValue(start xml.StartElement, depth int) (any, error) {
 }
 
 // SplitNUL separates the NUL-delimited plist stream emitted by powermetrics.
-func SplitNUL(data []byte) [][]byte {
-	raw := bytes.Split(data, []byte{0})
-	out := make([][]byte, 0, len(raw))
-	for _, part := range raw {
-		part = bytes.TrimSpace(part)
-		if len(part) > 0 {
-			out = append(out, part)
-		}
+// Empty streams remain valid, but separator and frame limits prevent a bounded
+// input from amplifying into millions of slice headers before parsing begins.
+func SplitNUL(data []byte) ([][]byte, error) {
+	return splitNULLimited(data, maxNULSegments, maxNULFrameBytes)
+}
+
+func splitNULLimited(data []byte, maxSegments, maxFrameBytes int) ([][]byte, error) {
+	if maxSegments < 1 || maxFrameBytes < 1 {
+		return nil, errors.New("NUL stream limits must be positive")
 	}
-	return out
+	capacity := bytes.Count(data, []byte{0}) + 1
+	if capacity > maxSegments {
+		capacity = maxSegments
+	}
+	out := make([][]byte, 0, capacity)
+	segments := 0
+	for len(data) > 0 {
+		segments++
+		if segments > maxSegments {
+			return nil, fmt.Errorf("NUL stream segment count exceeds %d", maxSegments)
+		}
+		end := bytes.IndexByte(data, 0)
+		part := data
+		if end >= 0 {
+			part = data[:end]
+		}
+		if len(part) > maxFrameBytes {
+			return nil, fmt.Errorf("NUL stream frame exceeds %d bytes", maxFrameBytes)
+		}
+		if trimmed := bytes.TrimSpace(part); len(trimmed) > 0 {
+			out = append(out, trimmed)
+		}
+		if end < 0 {
+			break
+		}
+		data = data[end+1:]
+	}
+	return out, nil
 }
 
 // ParseNUL decodes every plist in a NUL-delimited stream.
 func ParseNUL(data []byte) ([]any, error) {
-	parts := SplitNUL(data)
+	parts, err := SplitNUL(data)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]any, 0, len(parts))
 	for index, part := range parts {
 		value, err := Parse(part)

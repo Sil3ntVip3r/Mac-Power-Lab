@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestValidateNiceBounds(t *testing.T) {
@@ -37,6 +38,42 @@ func TestNormalizedChildLaunchOrdering(t *testing.T) {
 	}
 	if want := []string{"set:0", "start", "set:5"}; !reflect.DeepEqual(order, want) {
 		t.Fatalf("order=%v want=%v", order, want)
+	}
+}
+
+func TestNormalizedChildStartTimePrecedesDelayedRestoration(t *testing.T) {
+	current := time.Unix(1_000, 0)
+	startedAt := current.Add(time.Second)
+	setCalls := 0
+	set := func(_ context.Context, _ int) error {
+		setCalls++
+		if setCalls == 2 {
+			current = current.Add(5 * time.Second)
+		}
+		return nil
+	}
+	start := func(context.Context, string, ...string) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
+		current = startedAt
+		return nil, nil, nil, nil
+	}
+
+	_, _, _, got, err := startNormalizedAtWith(
+		context.Background(),
+		5,
+		"workload",
+		nil,
+		set,
+		start,
+		func() time.Time { return current },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Equal(startedAt) {
+		t.Fatalf("startedAt=%s want child start %s", got, startedAt)
+	}
+	if !current.Equal(startedAt.Add(5 * time.Second)) {
+		t.Fatalf("delayed restoration did not run: current=%s", current)
 	}
 }
 

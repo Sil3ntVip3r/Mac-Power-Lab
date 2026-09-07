@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/config"
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/model"
+	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/version"
 )
 
 func TestLoopbackTokenAPI(t *testing.T) {
@@ -68,9 +70,16 @@ func TestLoopbackTokenAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var status model.Status
+	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
+		t.Fatal(err)
+	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("authorized=%d", resp.StatusCode)
+	}
+	if status.Schema != version.StatusSchema || strings.TrimSpace(status.Version) == "" {
+		t.Fatalf("status identity schema=%q version=%q", status.Schema, status.Version)
 	}
 
 	authHeader := "Bearer " + strings.TrimSpace(string(tokenBytes))
@@ -229,5 +238,160 @@ func TestRequireLoopbackListener(t *testing.T) {
 	}
 	if err := requireLoopbackListener(&net.TCPAddr{IP: net.ParseIP("0.0.0.0"), Port: 1}); err == nil {
 		t.Fatal("expected wildcard address rejection")
+	}
+}
+
+func TestServeDiscoveryFilesHaveSingleOwner(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	tokenFile := filepath.Join(cfg.DataDir, "api.token")
+	addressFile := tokenFile + ".address"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	stopped := false
+	go func() {
+		done <- Serve(ctx, "127.0.0.1:0", tokenFile, NewEngine(cfg), false)
+	}()
+	defer func() {
+		if stopped {
+			return
+		}
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("first server shutdown: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("first server did not stop")
+		}
+	}()
+
+	waitForFile(t, addressFile)
+	originalToken, err := os.ReadFile(tokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalAddress, err := os.ReadFile(addressFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = Serve(context.Background(), "127.0.0.1:0", tokenFile, NewEngine(cfg), false)
+	if !errors.Is(err, errDiscoveryInUse) {
+		t.Fatalf("second server error=%v", err)
+	}
+	assertFileContents(t, tokenFile, originalToken)
+	assertFileContents(t, addressFile, originalAddress)
+
+	cancel()
+	select {
+	case err := <-done:
+		stopped = true
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("first server did not stop")
+	}
+	for _, path := range []string{tokenFile, addressFile} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("owned discovery file remained after shutdown: %s: %v", filepath.Base(path), err)
+		}
+	}
+}
+
+func TestServeListenFailurePreservesExistingDiscoveryFiles(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	tokenFile := filepath.Join(cfg.DataDir, "api.token")
+	addressFile := tokenFile + ".address"
+	staleToken := []byte("previous-token\n")
+	staleAddress := []byte("127.0.0.1:1\n")
+	if err := os.WriteFile(tokenFile, staleToken, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(addressFile, staleAddress, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err = Serve(context.Background(), listener.Addr().String(), tokenFile, NewEngine(cfg), false)
+	if err == nil {
+		t.Fatal("expected occupied listener address to fail")
+	}
+	assertFileContents(t, tokenFile, staleToken)
+	assertFileContents(t, addressFile, staleAddress)
+}
+
+func TestServeCleanupPreservesReplacedDiscoveryFile(t *testing.T) {
+	cfg := config.Default()
+	cfg.DataDir = t.TempDir()
+	tokenFile := filepath.Join(cfg.DataDir, "api.token")
+	addressFile := tokenFile + ".address"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- Serve(ctx, "127.0.0.1:0", tokenFile, NewEngine(cfg), false)
+	}()
+	waitForFile(t, addressFile)
+
+	replacement, err := os.ReadFile(tokenFile)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	replacementPath := tokenFile + ".replacement"
+	if err := os.WriteFile(replacementPath, replacement, 0o600); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	if err := os.Rename(replacementPath, tokenFile); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not stop")
+	}
+
+	assertFileContents(t, tokenFile, replacement)
+	if _, err := os.Stat(addressFile); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("owned address file remained: %v", err)
+	}
+}
+
+func waitForFile(t *testing.T, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(path); err == nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", filepath.Base(path))
+}
+
+func assertFileContents(t *testing.T, path string, expected []byte) {
+	t.Helper()
+	actual, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(actual, expected) {
+		t.Fatalf("%s contents changed", filepath.Base(path))
 	}
 }

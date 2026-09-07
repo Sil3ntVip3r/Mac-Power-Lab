@@ -74,7 +74,20 @@ func StartNormalized(
 	name string,
 	args ...string,
 ) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
-	return startNormalizedWith(ctx, configuredNice, name, args, setCurrent, execx.Start)
+	cmd, stdout, stderr, _, err := StartNormalizedAt(ctx, configuredNice, name, args...)
+	return cmd, stdout, stderr, err
+}
+
+// StartNormalizedAt is StartNormalized with the successful child start time.
+// The timestamp is captured after fork/exec and before backend priority is
+// restored, so callers can measure the child's full lifetime.
+func StartNormalizedAt(
+	ctx context.Context,
+	configuredNice int,
+	name string,
+	args ...string,
+) (*exec.Cmd, io.ReadCloser, io.ReadCloser, time.Time, error) {
+	return startNormalizedAtWith(ctx, configuredNice, name, args, setCurrent, execx.Start, time.Now)
 }
 
 func startNormalizedWith(
@@ -85,28 +98,57 @@ func startNormalizedWith(
 	set setter,
 	start starter,
 ) (*exec.Cmd, io.ReadCloser, io.ReadCloser, error) {
+	cmd, stdout, stderr, _, err := startNormalizedAtWith(
+		ctx,
+		configuredNice,
+		name,
+		args,
+		set,
+		start,
+		time.Now,
+	)
+	return cmd, stdout, stderr, err
+}
+
+func startNormalizedAtWith(
+	ctx context.Context,
+	configuredNice int,
+	name string,
+	args []string,
+	set setter,
+	start starter,
+	now func() time.Time,
+) (*exec.Cmd, io.ReadCloser, io.ReadCloser, time.Time, error) {
 	if ctx == nil {
-		return nil, nil, nil, errors.New("priority context must not be nil")
+		return nil, nil, nil, time.Time{}, errors.New("priority context must not be nil")
 	}
 	if err := ValidateNice(configuredNice); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, time.Time{}, err
 	}
 	if configuredNice == 0 {
-		return start(ctx, name, args...)
+		cmd, stdout, stderr, startErr := start(ctx, name, args...)
+		if startErr != nil {
+			return cmd, stdout, stderr, time.Time{}, startErr
+		}
+		return cmd, stdout, stderr, now(), nil
 	}
 
 	processPriorityMu.Lock()
 	defer processPriorityMu.Unlock()
 	if err := set(ctx, 0); err != nil {
-		return nil, nil, nil, fmt.Errorf("normalize backend priority for benchmark child: %w", err)
+		return nil, nil, nil, time.Time{}, fmt.Errorf("normalize backend priority for benchmark child: %w", err)
 	}
 
 	cmd, stdout, stderr, startErr := start(ctx, name, args...)
+	startedAt := time.Time{}
+	if startErr == nil {
+		startedAt = now()
+	}
 	restoreCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	restoreErr := set(restoreCtx, configuredNice)
 	cancel()
 	if restoreErr == nil {
-		return cmd, stdout, stderr, startErr
+		return cmd, stdout, stderr, startedAt, startErr
 	}
 
 	if stdout != nil {
@@ -118,7 +160,7 @@ func startNormalizedWith(
 	if cmd != nil {
 		_ = execx.StopGroup(cmd, time.Second)
 	}
-	return nil, nil, nil, errors.Join(
+	return nil, nil, nil, time.Time{}, errors.Join(
 		startErr,
 		fmt.Errorf("restore configured backend priority %d: %w", configuredNice, restoreErr),
 	)

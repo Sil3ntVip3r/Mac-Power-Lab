@@ -20,9 +20,16 @@ Dependencies point inward toward models and contracts. Collectors do not own rep
 On Battery Power:
 
 1. Battery discharge watts.
-2. BMS SystemPower.
-3. PowerTelemetry SystemEffectiveTotalLoad.
-4. `powermetrics` package/component estimates.
+2. `powermetrics` package estimate.
+3. `powermetrics` component sum.
+4. Unavailable when none of those source-defined signals is present.
+
+Private registry values such as `BatteryData.SystemPower`,
+`PowerTelemetryData.SystemEffectiveTotalLoad`, and
+`PowerDistribution.IPDInputPower` are not promoted into versioned watt fields:
+their published registry schemas do not establish a power unit. A present value
+therefore remains unavailable and produces one bounded source warning rather
+than being recursively selected or normalized by magnitude.
 
 On AC Power, MacPowerLab estimates charger output from system load plus battery charge acceptance, or subtracts battery assist. Exact wall draw still requires external metering.
 

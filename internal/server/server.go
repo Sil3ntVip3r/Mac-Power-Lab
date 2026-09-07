@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -32,14 +33,16 @@ import (
 )
 
 const (
-	maxRequestBody  = 1 << 20
-	maxEngineErrors = 100
+	maxRequestBody               = 1 << 20
+	maxEngineErrors              = 100
+	monitorStartupCleanupTimeout = 15 * time.Second
 )
 
 type monitor interface {
 	benchmark.Monitor
 	Start(context.Context, map[string]string) error
 	Stop(context.Context) error
+	Done() <-chan struct{}
 	FlushPending() error
 	Snapshot() (store.SessionSnapshot, error)
 	CadenceDiagnostics() model.CadenceDiagnostics
@@ -76,6 +79,10 @@ func defaultDependencies() engineDependencies {
 // settings-driven monitor restart.
 var ErrBenchmarkRunning = errors.New("cannot apply runtime settings while a benchmark is running")
 
+// ErrMonitorStopping prevents a replacement monitor from overlapping a
+// canceled startup whose bounded cleanup has not completed yet.
+var ErrMonitorStopping = errors.New("previous monitor startup is still stopping")
+
 // ErrHistoricalLoggingDisabled prevents an empty or misleading historical
 // report from being generated for a live-only session.
 var ErrHistoricalLoggingDisabled = errors.New("durable logging is disabled; enable logging before generating a historical report")
@@ -100,13 +107,14 @@ type Engine struct {
 	mu        sync.RWMutex
 	rootCtx   context.Context
 
-	manager       monitor
-	bench         benchmarkRunner
-	monitorCancel context.CancelFunc
-	run           *benchmarkRun
-	nextRunID     uint64
-	lastSession   string
-	errors        []string
+	manager         monitor
+	bench           benchmarkRunner
+	monitorCancel   context.CancelFunc
+	monitorStopping bool
+	run             *benchmarkRun
+	nextRunID       uint64
+	lastSession     string
+	errors          []string
 }
 
 func NewEngine(cfg config.Config) *Engine {
@@ -143,9 +151,13 @@ func (e *Engine) StartMonitor(ctx context.Context) error {
 func (e *Engine) startMonitorLocked(startupCtx context.Context) error {
 	e.mu.RLock()
 	alreadyRunning := e.manager != nil
+	monitorStopping := e.monitorStopping
 	cfg := e.cfg
 	e.mu.RUnlock()
 	if alreadyRunning {
+		if monitorStopping {
+			return ErrMonitorStopping
+		}
 		return nil
 	}
 	manager, controller, monitorCancel, err := e.startMonitorComponentsLocked(
@@ -168,28 +180,15 @@ func (e *Engine) startMonitorComponentsLocked(
 	if startupCtx == nil {
 		return nil, nil, nil, errors.New("start-monitor context must not be nil")
 	}
+	e.mu.RLock()
+	monitorStopping := e.monitorStopping
+	e.mu.RUnlock()
+	if monitorStopping {
+		return nil, nil, nil, ErrMonitorStopping
+	}
 	if err := startupCtx.Err(); err != nil {
 		return nil, nil, nil, fmt.Errorf("start-monitor context is done: %w", err)
 	}
-	if runtime.GOOS == "darwin" {
-		sudoCtx, cancel := context.WithTimeout(startupCtx, 10*time.Second)
-		err := e.deps.ensureSudo(sudoCtx, false)
-		cancel()
-		if err != nil {
-			return nil, nil, nil, err
-		}
-	}
-	priorityCtx, priorityCancel := context.WithTimeout(startupCtx, 15*time.Second)
-	err := e.deps.setPriority(priorityCtx, cfg.Runtime.ProcessNice)
-	priorityCancel()
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("apply process nice %d: %w", cfg.Runtime.ProcessNice, err)
-	}
-	manager, err := e.deps.newMonitor(cfg)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("create monitor: %w", err)
-	}
-
 	root := e.rootCtx
 	if root == nil {
 		root = startupCtx
@@ -197,10 +196,64 @@ func (e *Engine) startMonitorComponentsLocked(
 	if err := root.Err(); err != nil {
 		return nil, nil, nil, fmt.Errorf("engine context is done: %w", err)
 	}
+	startupOperationCtx, cancelStartupOperation := context.WithCancel(startupCtx)
+	stopRootCancellation := context.AfterFunc(root, cancelStartupOperation)
+	defer func() {
+		stopRootCancellation()
+		cancelStartupOperation()
+	}()
+	if runtime.GOOS == "darwin" {
+		sudoCtx, cancel := context.WithTimeout(startupOperationCtx, 10*time.Second)
+		err := e.deps.ensureSudo(sudoCtx, false)
+		cancel()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	priorityCtx, priorityCancel := context.WithTimeout(startupOperationCtx, 15*time.Second)
+	err := e.deps.setPriority(priorityCtx, cfg.Runtime.ProcessNice)
+	priorityCancel()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("apply process nice %d: %w", cfg.Runtime.ProcessNice, err)
+	}
+	if err := startupOperationCtx.Err(); err != nil {
+		return nil, nil, nil, fmt.Errorf("start-monitor operation is done: %w", err)
+	}
+	manager, err := e.deps.newMonitor(cfg)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create monitor: %w", err)
+	}
+	if err := startupOperationCtx.Err(); err != nil {
+		return nil, nil, nil, fmt.Errorf("start-monitor operation is done: %w", err)
+	}
+
 	monitorCtx, monitorCancel := context.WithCancel(root)
 	if err := manager.Start(monitorCtx, metadata); err != nil {
 		monitorCancel()
 		return nil, nil, nil, fmt.Errorf("start monitor: %w", err)
+	}
+	startupErr := startupOperationCtx.Err()
+	if startupErr == nil {
+		startupErr = root.Err()
+	}
+	if startupErr != nil {
+		monitorCancel()
+		cleanupCtx, cleanupCancel := context.WithTimeout(
+			context.Background(),
+			monitorStartupCleanupTimeout,
+		)
+		stopErr := manager.Stop(cleanupCtx)
+		cleanupCancel()
+		if stopErr != nil && !monitorCompleted(manager) {
+			// Retain ownership of an incompletely stopped monitor. It remains
+			// benchmark-ineligible and blocks replacement startup until a later
+			// StopMonitor call completes the same manager.
+			e.publishStoppingMonitor(manager, monitorCancel)
+		}
+		return nil, nil, nil, errors.Join(
+			fmt.Errorf("start-monitor operation is done: %w", startupErr),
+			wrapOptional("stop monitor after canceled startup", stopErr),
+		)
 	}
 	controller := e.deps.newBenchmark(manager)
 	return manager, controller, monitorCancel, nil
@@ -215,6 +268,20 @@ func (e *Engine) publishMonitor(
 	e.manager = manager
 	e.bench = controller
 	e.monitorCancel = monitorCancel
+	e.monitorStopping = false
+	e.lastSession = manager.SessionDir()
+	e.mu.Unlock()
+}
+
+func (e *Engine) publishStoppingMonitor(
+	manager monitor,
+	monitorCancel context.CancelFunc,
+) {
+	e.mu.Lock()
+	e.manager = manager
+	e.bench = nil
+	e.monitorCancel = monitorCancel
+	e.monitorStopping = true
 	e.lastSession = manager.SessionDir()
 	e.mu.Unlock()
 }
@@ -246,10 +313,11 @@ func (e *Engine) stopMonitorOnlyLocked(ctx context.Context) error {
 	if cancel != nil {
 		cancel()
 	}
-	if err := manager.Stop(ctx); err != nil {
+	stopErr := manager.Stop(ctx)
+	if stopErr != nil && !monitorCompleted(manager) {
 		// Keep the manager published when shutdown did not complete. Reporting it
 		// as stopped would allow a second monitor to be launched over a live one.
-		return err
+		return stopErr
 	}
 
 	e.mu.Lock()
@@ -258,9 +326,22 @@ func (e *Engine) stopMonitorOnlyLocked(ctx context.Context) error {
 		e.manager = nil
 		e.bench = nil
 		e.monitorCancel = nil
+		e.monitorStopping = false
 	}
 	e.mu.Unlock()
-	return nil
+	return stopErr
+}
+
+func monitorCompleted(manager monitor) bool {
+	if manager == nil {
+		return true
+	}
+	select {
+	case <-manager.Done():
+		return true
+	default:
+		return false
+	}
 }
 
 // RuntimeSettings returns the current effective settings, including startup
@@ -509,6 +590,19 @@ func (e *Engine) stopBenchmarkLocked(ctx context.Context) error {
 		return nil
 	}
 	run.cancel()
+	// Prefer a completed run even when the caller supplies an already-expired
+	// context. Selecting directly between two ready channels would otherwise
+	// report a nondeterministic timeout after cleanup had already finished.
+	select {
+	case <-run.done:
+		e.mu.Lock()
+		if e.run == run {
+			e.run = nil
+		}
+		e.mu.Unlock()
+		return nil
+	default:
+	}
 	select {
 	case <-run.done:
 		e.mu.Lock()
@@ -518,6 +612,16 @@ func (e *Engine) stopBenchmarkLocked(ctx context.Context) error {
 		e.mu.Unlock()
 		return nil
 	case <-ctx.Done():
+		select {
+		case <-run.done:
+			e.mu.Lock()
+			if e.run == run {
+				e.run = nil
+			}
+			e.mu.Unlock()
+			return nil
+		default:
+		}
 		return fmt.Errorf("stop benchmark: %w", ctx.Err())
 	}
 }
@@ -715,23 +819,25 @@ func Serve(ctx context.Context, addr, tokenFile string, engine *Engine, autoMoni
 		return errors.New("refusing non-loopback API address")
 	}
 
-	token, err := newToken()
-	if err != nil {
-		return err
-	}
 	if tokenFile == "" {
 		tokenFile = filepath.Join(engine.cfg.DataDir, "api.token")
 	}
 	if err := os.MkdirAll(filepath.Dir(tokenFile), 0o700); err != nil {
 		return fmt.Errorf("create token directory: %w", err)
 	}
-	if err := atomicPrivateFile(tokenFile, []byte(token+"\n")); err != nil {
-		return fmt.Errorf("write API token: %w", err)
+	releaseDiscovery, err := acquireDiscoveryLock(tokenFile + ".lock")
+	if err != nil {
+		return err
 	}
 	addressFile := tokenFile + ".address"
 	defer func() {
-		_ = os.Remove(addressFile)
-		_ = os.Remove(tokenFile)
+		if err := releaseDiscovery(); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("release API discovery lock: %w", err))
+		}
+	}()
+	ownedFiles := make([]ownedPrivateFile, 0, 2)
+	defer func() {
+		retErr = errors.Join(retErr, cleanupOwnedPrivateFiles(ownedFiles))
 	}()
 
 	listener, err := net.Listen("tcp", addr)
@@ -743,9 +849,30 @@ func Serve(ctx context.Context, addr, tokenFile string, engine *Engine, autoMoni
 		return err
 	}
 	actual := listener.Addr().String()
-	if err := atomicPrivateFile(addressFile, []byte(actual+"\n")); err != nil {
+	token, err := newToken()
+	if err != nil {
+		return err
+	}
+	tokenData := []byte(token + "\n")
+	tokenIdentity, err := atomicPrivateFile(tokenFile, tokenData)
+	if err != nil {
+		return fmt.Errorf("write API token: %w", err)
+	}
+	ownedFiles = append(ownedFiles, ownedPrivateFile{
+		path:     tokenFile,
+		contents: tokenData,
+		identity: tokenIdentity,
+	})
+	addressData := []byte(actual + "\n")
+	addressIdentity, err := atomicPrivateFile(addressFile, addressData)
+	if err != nil {
 		return fmt.Errorf("write API address: %w", err)
 	}
+	ownedFiles = append(ownedFiles, ownedPrivateFile{
+		path:     addressFile,
+		contents: addressData,
+		identity: addressIdentity,
+	})
 
 	serveCtx, serveCancel := context.WithCancel(ctx)
 	defer serveCancel()
@@ -976,29 +1103,102 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	}
 }
 
-func atomicPrivateFile(path string, data []byte) error {
+func atomicPrivateFile(path string, data []byte) (os.FileInfo, error) {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*.tmp")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tmpPath := tmp.Name()
 	defer func() { _ = os.Remove(tmpPath) }()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
+	}
+	identity, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		return nil, err
 	}
 	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return nil, err
+	}
+	return identity, nil
+}
+
+type ownedPrivateFile struct {
+	path     string
+	contents []byte
+	identity os.FileInfo
+}
+
+func cleanupOwnedPrivateFiles(files []ownedPrivateFile) error {
+	var cleanupErr error
+	for index := len(files) - 1; index >= 0; index-- {
+		if err := removeOwnedPrivateFile(files[index]); err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove API discovery file %q: %w", files[index].path, err))
+		}
+	}
+	return cleanupErr
+}
+
+// removeOwnedPrivateFile refuses to unlink a path unless it still names the
+// same regular file with the exact contents written by this Serve instance.
+// The lifetime discovery lock prevents cooperating servers from racing this
+// check; the identity and content checks protect against unrelated replacement.
+func removeOwnedPrivateFile(owned ownedPrivateFile) error {
+	info, err := os.Lstat(owned.path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case owned.identity == nil:
+		return errors.New("API discovery file identity is missing")
+	case !info.Mode().IsRegular(), info.Size() != int64(len(owned.contents)):
+		return nil
+	case !os.SameFile(owned.identity, info):
+		return nil
+	}
+
+	file, err := os.Open(owned.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
-	return os.Rename(tmpPath, path)
+	openedInfo, statErr := file.Stat()
+	data, readErr := io.ReadAll(io.LimitReader(file, int64(len(owned.contents))+1))
+	closeErr := file.Close()
+	if err := errors.Join(statErr, readErr, closeErr); err != nil {
+		return err
+	}
+	if !os.SameFile(owned.identity, openedInfo) || !bytes.Equal(data, owned.contents) {
+		return nil
+	}
+
+	current, err := os.Lstat(owned.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(owned.identity, current) {
+		return nil
+	}
+	return os.Remove(owned.path)
 }
 
 func newToken() (string, error) {

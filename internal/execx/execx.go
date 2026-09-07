@@ -126,6 +126,10 @@ func Run(ctx context.Context, maxOutput int, name string, args ...string) (Resul
 	cmd.Stderr = stderr
 
 	err := cmd.Run()
+	// Run returns no process handle, so it owns the complete process group.
+	// Wait only reaps the group leader; always remove any descendant that
+	// detached its standard streams and survived a successful leader exit.
+	killProcessGroup(cmd)
 	result := Result{
 		Stdout:          bytes.Clone(stdout.Bytes()),
 		Stderr:          bytes.Clone(stderr.Bytes()),
@@ -136,9 +140,6 @@ func Run(ctx context.Context, maxOutput int, name string, args ...string) (Resul
 	}
 
 	if ctx.Err() != nil {
-		// CommandContext invokes the configured group cancellation. Escalate once
-		// more after Wait returns to avoid leaving grandchildren behind.
-		killProcessGroup(cmd)
 		return result, fmt.Errorf("%s cancelled: %w", name, ctx.Err())
 	}
 	if err != nil {
@@ -170,11 +171,11 @@ func RunInteractive(ctx context.Context, name string, args ...string) error {
 		return errors.New("context must not be nil")
 	}
 	cmd := exec.CommandContext(ctx, name, args...)
-	configureProcess(cmd)
+	configureInteractiveProcess(cmd)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {
-			killProcessGroup(cmd)
+			killInteractiveProcess(cmd)
 			return ctx.Err()
 		}
 		return fmt.Errorf("interactive command %s failed: %w", name, err)
@@ -210,6 +211,32 @@ func Start(ctx context.Context, name string, args ...string) (*exec.Cmd, io.Read
 	return cmd, stdout, stderr, nil
 }
 
+// TerminateProcessGroups requests graceful shutdown for every owned command,
+// waits one shared grace period, and then kills every group. It never calls
+// Wait; callers retain sole ownership of each command's Wait call.
+func TerminateProcessGroups(commands []*exec.Cmd, grace time.Duration) {
+	owned := make([]*exec.Cmd, 0, len(commands))
+	for _, cmd := range commands {
+		if cmd != nil && cmd.Process != nil {
+			owned = append(owned, cmd)
+		}
+	}
+	if len(owned) == 0 {
+		return
+	}
+	if grace <= 0 {
+		grace = defaultWaitDelay
+	}
+	for _, cmd := range owned {
+		_ = signalProcessGroup(cmd)
+	}
+	timer := time.NewTimer(grace)
+	<-timer.C
+	for _, cmd := range owned {
+		killProcessGroup(cmd)
+	}
+}
+
 // StopGroup requests graceful shutdown and escalates to kill after grace.
 // It must only be used by the goroutine that owns cmd.Wait.
 func StopGroup(cmd *exec.Cmd, grace time.Duration) error {
@@ -220,6 +247,10 @@ func StopGroup(cmd *exec.Cmd, grace time.Duration) error {
 		grace = defaultWaitDelay
 	}
 	_ = signalProcessGroup(cmd)
+	// Wait observes only the group leader. Always kill the group once that Wait
+	// completes so a descendant that ignored the graceful signal cannot outlive
+	// the owned command merely because its leader exited first.
+	defer killProcessGroup(cmd)
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	timer := time.NewTimer(grace)

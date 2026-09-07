@@ -24,7 +24,7 @@ It combines a highly concurrent **Go engine**, native CPU/memory/Metal workloads
 - Terminal UI, CLI, authenticated loopback API, and native SwiftUI dashboard
 - Versioned runtime profiles with independent live, sensor, attribution, and durable-log cadences
 - Live-only monitoring and ordinary process nice control without real-time scheduling
-- Frozen legacy Python/zsh implementation for parity and rollback
+- Active legacy Python/zsh compatibility implementation for parity and rollback, plus a frozen v0.12.0 reference snapshot
 
 ## Requirements
 
@@ -51,6 +51,8 @@ open ./dist/MacPowerLab.app
 ```
 
 The bootstrap removes quarantine only from this project directory, builds and ad-hoc signs local executables, runs tests, builds native workloads, and creates the app bundle. It does **not** disable Gatekeeper globally.
+
+Portable source archives keep prebuilt commands under architecture-qualified paths such as `bin/darwin-arm64/macpowerlab`. The local build scripts create `bin/macpowerlab` for the current host; that producer-specific alias is intentionally not stored in portable archives.
 
 ## CLI examples
 
@@ -87,6 +89,11 @@ The bootstrap removes quarantine only from this project directory, builds and ad
 
 # Application power audit
 ./bin/macpowerlab benchmark app-audit --duration 20m
+
+# Use native workload sources and binaries from custom locations
+./bin/macpowerlab benchmark cpu \
+  --native-dir /path/to/native \
+  --native-bin-dir /path/to/bin/native
 
 # Custom CPU + GPU battery test
 ./bin/macpowerlab benchmark custom \

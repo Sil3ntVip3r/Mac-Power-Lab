@@ -25,14 +25,16 @@ Major v0.9.0 upgrades:
 """
 
 import argparse
-import os
 import csv
 import curses
 import json
+import math
 import os
 import plistlib
 import re
+import stat
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -463,57 +465,33 @@ def adapter_info(b):
 
 
 def temperature_from_battery(b, banks=None):
-    banks = banks or []
+    """Decode only source-defined root AppleSmartBattery temperature keys."""
+    # Keep the historical argument for callers, but bank and nested aliases do
+    # not share the root AppleSmartBattery unit contract.
+    _ = banks
 
-    def plausible_temp(raw_value):
+    def decode(raw_value, to_celsius):
         if raw_value is None:
-            return None
+            return None, None
+        if isinstance(raw_value, bool):
+            return None, None
         try:
             raw_value = float(raw_value)
         except Exception:
-            return None
+            return None, None
+        if not math.isfinite(raw_value):
+            return None, None
+        celsius = to_celsius(raw_value)
+        if not math.isfinite(celsius) or not -20.0 <= celsius <= 85.0:
+            return None, None
+        return raw_value, celsius
 
-        candidates = []
-        # Common Apple battery encodings seen across betas:
-        # - deci-Kelvin: 3061 -> 33.0 C
-        # - centi-Celsius: 3589 -> 35.89 C
-        # - plain Celsius: 34 -> 34 C
-        if raw_value > 2000:
-            candidates.append((raw_value / 10.0) - 273.15)
-            candidates.append(raw_value / 100.0)
-        elif raw_value > 200:
-            candidates.append(raw_value - 273.15)
-            candidates.append(raw_value / 10.0)
-        else:
-            candidates.append(raw_value)
-
-        valid = [c for c in candidates if -20.0 <= c <= 85.0]
-        if not valid:
-            return None
-        return min(valid, key=lambda c: abs(c - 35.0))
-
-    def first_raw(keys):
-        sources = [b, b.get("BatteryData") if isinstance(b.get("BatteryData"), dict) else None]
-        for bank in banks:
-            if isinstance(bank, dict):
-                sources.append(bank)
-                bd = bank.get("BatteryData")
-                if isinstance(bd, dict):
-                    sources.append(bd)
-        for source in sources:
-            if not isinstance(source, dict):
-                continue
-            for key in keys:
-                value = get_num(source, key)
-                if value is not None:
-                    return value
-        return None
-
-    raw = first_raw(["Temperature", "BatteryTemperature"])
-    virtual_raw = first_raw(["VirtualTemperature"])
-
-    c = plausible_temp(raw)
-    vc = plausible_temp(virtual_raw)
+    if not isinstance(b, dict):
+        b = {}
+    # AppleSmartBattery Temperature is Smart Battery deci-Kelvin. AppleSmartBattery
+    # VirtualTemperature is published by the driver in centi-Celsius.
+    raw, c = decode(b.get("Temperature"), lambda value: value / 10.0 - 273.15)
+    virtual_raw, vc = decode(b.get("VirtualTemperature"), lambda value: value / 100.0)
     f = ((c * 9 / 5) + 32) if c is not None else None
     vf = ((vc * 9 / 5) + 32) if vc is not None else None
 
@@ -577,28 +555,9 @@ def estimated_wh(raw_capacity_mah, voltage_v):
 
 
 def telemetry_power_to_watts(value):
-    """
-    AppleSmartBattery PowerTelemetryData values are not formally documented.
-
-    v0.3.1 used /100, but the user's debug data showed:
-      BatteryData.SystemPower = 24.175 W
-      PowerTelemetryData.SystemLoad = 24175
-
-    That lines up as 24175 / 1000 = 24.175 W.
-
-    Treat this as a secondary estimate/debug value. BatteryData.SystemPower
-    is preferred when available.
-    """
-    if value is None:
-        return None
-    try:
-        value = float(value)
-    except Exception:
-        return None
-
-    if abs(value) > 1000:
-        return value / 1000.0
-    return value
+    """Keep undocumented private power values unavailable as watts."""
+    _ = value
+    return None
 
 
 def battery_data_stats(b, banks=None):
@@ -658,8 +617,11 @@ def battery_data_stats(b, banks=None):
         lifetime = {}
 
     stats = {
-        "bms_system_power_w": first_num("SystemPower"),
-        "bms_adapter_power_w": first_num("AdapterPower"),
+        # BatteryData power fields have no published unit contract. The frozen
+        # monitor retains its historical guesses; the active monitor fails
+        # closed rather than assigning a watt unit by name or magnitude.
+        "bms_system_power_w": None,
+        "bms_adapter_power_w": None,
         "bms_state_of_charge": first_num("StateOfCharge"),
         "bms_filtered_current": first_num("FilteredCurrent"),
         "bms_iss_current": first_num("ISS"),
@@ -730,73 +692,29 @@ def power_distribution_stats(b):
     raw_voltage = pd.get("IPDInputVoltage")
     raw_current = pd.get("IPDInputCurrent")
 
-    def volts(v):
-        try:
-            v = float(v)
-        except Exception:
-            return None
-        return v / 1000.0 if abs(v) > 100 else v
-
-    def amps(v):
-        try:
-            v = float(v)
-        except Exception:
-            return None
-        return v / 1000.0 if abs(v) > 100 else v
-
     return {
         "pd_ipd_input_power_raw": raw_power,
         "pd_ipd_input_power_w": telemetry_power_to_watts(raw_power),
         "pd_ipd_input_voltage_raw": raw_voltage,
-        "pd_ipd_input_voltage_v": volts(raw_voltage),
+        "pd_ipd_input_voltage_v": None,
         "pd_ipd_input_current_raw": raw_current,
-        "pd_ipd_input_current_a": amps(raw_current),
+        "pd_ipd_input_current_a": None,
     }
 
 
 def primary_total_load(row):
-    """
-    v0.8.6 power hierarchy.
-
-    On Battery Power, battery discharge watts are the best real total-load signal.
-    On AC Power, do not treat IPDInputPower as system load; it is adapter/input-side
-    power and can double-count if added to battery charge acceptance.
-    """
+    """Select only source-defined total-load signals."""
     net = row.get("net_battery_watts")
     mode = row.get("mode")
-    power_source = row.get("power_source")
 
     if mode == "DISCHARGING" and net is not None and net < -2:
         return abs(net), "battery discharge watts"
-
-    bms = row.get("bms_system_power_w")
-    if bms is not None and bms > 0:
-        return bms, "BMS SystemPower"
-
-    eff = row.get("telemetry_system_effective_total_load_w")
-    if eff is not None and 0 < eff < 300:
-        return eff, "PowerTelemetry SystemEffectiveTotalLoad"
-
-    # AC split estimate: adapter draw minus battery charge. This is a low-confidence
-    # estimate if battery charge exceeds reported adapter draw due sensor mismatch.
-    adapter_draw = row.get("adapter_calculated_watts") or row.get("pd_ipd_input_power_w") or row.get("adapter_reported_watts")
-    if power_source == "AC Power" and adapter_draw is not None:
-        if net is not None and net < -2:
-            return adapter_draw + abs(net), "adapter draw plus battery assist"
-        if net is not None and net > 0:
-            system_est = adapter_draw - net
-            if 0 < system_est < 300:
-                return system_est, "adapter draw minus battery charge estimate"
-        # Fall through to component estimate rather than mislabeling adapter input as system load.
 
     soc = row.get("soc_power_w")
     if soc is not None and 0 < soc < 300:
         return soc, "powermetrics SoC/component estimate"
 
-    if power_source == "AC Power" and adapter_draw is not None and adapter_draw > 0:
-        return None, "AC adapter draw available; system split unreliable"
-
-    return None, "no reliable total-load source"
+    return None, "no source-defined total-load signal"
 
 
 def power_mode(pmset_info, ioreg_external_connected, ioreg_is_charging, net_watts):
@@ -895,7 +813,6 @@ def stress_process_activity():
 def powermetrics_component_note(row):
     primary = row.get("primary_total_load_w")
     source = row.get("primary_total_load_source")
-    bms = row.get("bms_system_power_w")
     soc = row.get("soc_power_w")
     cpu = row.get("cpu_power_w")
     stress_cpu = row.get("stress_cpu_percent")
@@ -910,11 +827,9 @@ def powermetrics_component_note(row):
     if (p_active is not None and p_active > 50) or (e_active is not None and e_active > 80):
         if cpu is not None and cpu <= 0.05:
             return "CPU watts missing, but cluster residency proves CPU activity"
-    if bms is None and primary is not None:
-        return f"BMS missing; using {source}"
-    if bms is None:
-        return "BMS total unavailable; using best available estimate"
-    return "ok"
+    if primary is not None:
+        return f"using {source}"
+    return "no source-defined total-load estimate available"
 
 
 def whole_mac_power_estimate(mode, net_watts):
@@ -935,12 +850,12 @@ def whole_mac_power_estimate(mode, net_watts):
 
 def charger_live_verdict(row):
     """
-    Live charger verdict based on adapter rating, BMS SystemPower, and battery flow.
+    Live charger verdict based on adapter rating and source-defined load signals.
 
     On AC:
-    - BMS SystemPower is treated as preferred system load.
+    - A source-defined primary load may come from powermetrics.
     - Positive net battery watts means battery is accepting charge.
-    - Visible charger load ≈ BMS SystemPower + positive battery charge watts.
+    - Visible charger load ≈ primary load + positive battery charge watts.
     """
     adapter_w = row.get("adapter_reported_watts")
     net_w = row.get("net_battery_watts")
@@ -1416,10 +1331,49 @@ CSV_HEADERS = [
 ]
 
 
+def ensure_private_log_directory(path, tighten_existing=False):
+    """Create a private log directory; tighten app-owned directories in place."""
+    existed = os.path.lexists(path)
+    if existed and not os.path.isdir(path):
+        raise OSError(f"log directory is not a directory: {path}")
+    if not existed:
+        os.makedirs(path, mode=0o700, exist_ok=True)
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) and (tighten_existing or not existed):
+        raise OSError(f"log directory is not a real directory: {path}")
+    if tighten_existing or not existed:
+        os.chmod(path, 0o700)
+
+
+def open_private_log_file(path, mode="w", newline=None):
+    """Open one regular logger file with no symlink following and mode 0600."""
+    if mode not in ("r", "w"):
+        raise ValueError(f"unsupported private log mode: {mode}")
+    if not hasattr(os, "O_NOFOLLOW") and os.path.islink(path):
+        raise OSError(f"refusing symlink log file: {path}")
+
+    flags = os.O_RDONLY if mode == "r" else os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(f"log path is not a regular file: {path}")
+        if mode == "w":
+            os.fchmod(descriptor, 0o600)
+        return os.fdopen(descriptor, mode, newline=newline, encoding="utf-8")
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
 class RunLogger:
-    def __init__(self, log_arg, no_log=False, debug_every=30, keep_raw_debug=True):
+    def __init__(self, log_arg, no_log=False, debug_every=30, keep_raw_debug=True, write_sidecars=True):
         self.enabled = not no_log
         self.keep_raw_debug = keep_raw_debug
+        self.write_sidecars = write_sidecars
         self.debug_every = max(1, int(debug_every))
         self.sample_count = 0
         self.csv_fh = None
@@ -1437,29 +1391,32 @@ class RunLogger:
 
         script_dir = os.path.dirname(os.path.abspath(__file__))
         logs_dir = os.path.join(script_dir, "logs")
-        os.makedirs(logs_dir, exist_ok=True)
 
         if log_arg and log_arg != "auto":
             self.csv_path = os.path.abspath(os.path.expanduser(log_arg))
-            os.makedirs(os.path.dirname(self.csv_path), exist_ok=True)
+            ensure_private_log_directory(os.path.dirname(self.csv_path))
             stem = os.path.splitext(os.path.basename(self.csv_path))[0]
             self.run_id = stem.replace("mac_power_", "") or self.run_id
             self.base_dir = os.path.dirname(self.csv_path)
         else:
+            ensure_private_log_directory(logs_dir, tighten_existing=True)
             self.csv_path = os.path.join(logs_dir, f"mac_power_{self.run_id}.csv")
             self.base_dir = logs_dir
 
-        stem = os.path.splitext(os.path.basename(self.csv_path))[0]
-        self.events_path = os.path.join(self.base_dir, f"{stem}_events.jsonl")
-        self.debug_path = os.path.join(self.base_dir, f"{stem}_debug.json")
+        try:
+            self.csv_fh = open_private_log_file(self.csv_path, newline="")
+            self.csv_writer = csv.writer(self.csv_fh)
+            self.csv_writer.writerow(CSV_HEADERS)
 
-        self.csv_fh = open(self.csv_path, "w", newline="", encoding="utf-8")
-        self.csv_writer = csv.writer(self.csv_fh)
-        self.csv_writer.writerow(CSV_HEADERS)
-
-        self.events_fh = open(self.events_path, "w", encoding="utf-8")
-
-        self.write_debug_header()
+            if self.write_sidecars:
+                stem = os.path.splitext(os.path.basename(self.csv_path))[0]
+                self.events_path = os.path.join(self.base_dir, f"{stem}_events.jsonl")
+                self.debug_path = os.path.join(self.base_dir, f"{stem}_debug.json")
+                self.events_fh = open_private_log_file(self.events_path)
+                self.write_debug_header()
+        except Exception:
+            self.close()
+            raise
 
     def write_debug_header(self):
         if not self.enabled or not self.debug_path:
@@ -1477,7 +1434,7 @@ class RunLogger:
             ],
             "debug_samples": [],
         }
-        with open(self.debug_path, "w", encoding="utf-8") as f:
+        with open_private_log_file(self.debug_path) as f:
             json.dump(data, f, indent=2)
 
     def write_csv(self, row):
@@ -1508,7 +1465,7 @@ class RunLogger:
             return
 
         try:
-            with open(self.debug_path, "r", encoding="utf-8") as f:
+            with open_private_log_file(self.debug_path, mode="r") as f:
                 data = json.load(f)
         except Exception:
             data = {"run_id": self.run_id, "debug_samples": []}
@@ -1549,7 +1506,7 @@ class RunLogger:
         # Keep last 50 debug snapshots.
         data["debug_samples"] = data["debug_samples"][-50:]
 
-        with open(self.debug_path, "w", encoding="utf-8") as f:
+        with open_private_log_file(self.debug_path) as f:
             json.dump(data, f, indent=2, ensure_ascii=False)
 
     def close(self):
@@ -1811,7 +1768,7 @@ class StableHealthTracker:
         if temp is not None and temp >= 35:
             return False
 
-        sys_w = row.get("bms_system_power_w")
+        sys_w = row.get("primary_total_load_w")
         if sys_w is not None and sys_w >= 45:
             return False
 
@@ -2637,6 +2594,12 @@ def default_log_arg():
     return "auto"
 
 
+def collect_powermetrics_once(sample_ms=1000):
+    worker = PowermetricsWorker(sample_ms=sample_ms)
+    worker._run_once()
+    return worker.snapshot()
+
+
 def print_raw_keys(phase_file):
     row, _ = collect_reading(phase_file)
     print(f"{APP_NAME} v{VERSION} - AppleSmartBattery keys")
@@ -2650,8 +2613,7 @@ def print_recursive_debug(phase_file):
     print(json.dumps(recursive_sanitize(raw), indent=2, ensure_ascii=False))
 
 
-def print_once(phase_file):
-    row, _ = collect_reading(phase_file)
+def print_reading(row):
     print(f"{APP_NAME} v{VERSION}")
     print(f"Time: {row['display_time']}")
     print(f"Phase: {row['phase']}")
@@ -2668,6 +2630,33 @@ def print_once(phase_file):
     print(f"Voltage / amps: {fmt(row['battery_voltage_v'], ' V', 3)} / {fmt(row['battery_amperage_a'], ' A', 3)}")
     print(f"Adapter rated watts: {safe_str(row['adapter_reported_watts'])} W")
     print(f"Live health estimate: {fmt(row['battery_health_percent'], '%', 1)}")
+
+
+def print_once(phase_file):
+    row, _ = collect_reading(phase_file)
+    print_reading(row)
+
+
+def run_once(args, log_requested=False):
+    pm_snapshot = collect_powermetrics_once(args.powermetrics_sample_ms) if args.powermetrics else None
+    row, _ = collect_reading(args.phase_file, pm_snapshot)
+    print_reading(row)
+
+    if not log_requested or args.no_log:
+        return row
+
+    logger = RunLogger(
+        args.log,
+        no_log=False,
+        debug_every=args.debug_every,
+        keep_raw_debug=not args.no_debug_json,
+        write_sidecars=False,
+    )
+    try:
+        logger.write_csv(row)
+    finally:
+        logger.close()
+    return row
 
 
 # -------------------------
@@ -2812,13 +2801,14 @@ def curses_main(stdscr, args):
                 logger.close()
 
 
-def main():
+def main(argv=None):
+    raw_args = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=f"{APP_NAME} v{VERSION}")
     parser.add_argument("--version", action="version", version=f"{APP_NAME} v{VERSION}")
     parser.add_argument("--interval", type=float, default=0.5, help="Refresh interval in seconds. Default: 0.5")
     parser.add_argument("--rolling-window", type=float, default=60.0, help="Rolling stats window in seconds. Default: 60")
     parser.add_argument("--baseline-seconds", type=float, default=45.0, help="Initial baseline capture seconds. Default: 45")
-    parser.add_argument("--log", default=default_log_arg(), help="CSV log path or 'auto'. Default: auto")
+    parser.add_argument("--log", default=None, help="CSV log path or 'auto'. Default: auto")
     parser.add_argument("--no-log", action="store_true", help="Disable CSV/events/debug logging")
     parser.add_argument("--no-debug-json", action="store_true", help="Disable debug JSON snapshots")
     parser.add_argument("--debug-every", type=int, default=30, help="Write raw debug snapshot every N samples. Default: 30")
@@ -2847,7 +2837,10 @@ def main():
     parser.set_defaults(app_power_resolve_bundles=True)
     parser.add_argument("--system-profiler", action="store_true", help="Enable slow System Information power cross-check")
     parser.add_argument("--system-profiler-every", type=float, default=60.0, help="Seconds between system_profiler checks. Default: 60")
-    args = parser.parse_args()
+    args = parser.parse_args(raw_args)
+    log_requested = args.log is not None
+    if args.log is None:
+        args.log = default_log_arg()
 
     if args.app_power is None:
         args.app_power = bool(args.powermetrics)
@@ -2873,7 +2866,7 @@ def main():
         return
 
     if args.once:
-        print_once(args.phase_file)
+        run_once(args, log_requested=log_requested)
         return
 
     curses.wrapper(curses_main, args)

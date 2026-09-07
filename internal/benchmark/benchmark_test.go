@@ -1,16 +1,22 @@
 package benchmark
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/execx"
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/model"
+	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/priority"
 )
 
 func TestCatalogPlansAreValid(t *testing.T) {
@@ -357,6 +363,17 @@ func TestWorkloadCommandsAreRecordedAndRunIDIsUniqueLogNamespace(t *testing.T) {
 	}
 }
 
+func TestWorkloadCommandsPreserveFractionalSeconds(t *testing.T) {
+	phase := Phase{Name: "CPU", Kind: "cpu", Duration: 1500 * time.Millisecond, RunID: "run-1"}
+	commands, err := workloadCommands(phase, Options{BinDir: "/tmp/bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commands) != 1 || commands[0][1] != "1.5" {
+		t.Fatalf("commands=%v want fractional duration argument 1.5", commands)
+	}
+}
+
 func TestControllerFlushesSamplesAroundEveryPhase(t *testing.T) {
 	monitor := &fakeMonitor{
 		sample:  &model.PowerSample{Battery: model.BatterySample{PowerSource: "Battery Power"}},
@@ -521,11 +538,256 @@ func TestRunCommandsPreservesDeadlineForGracefulExit(t *testing.T) {
 		"run",
 		"phase",
 		[][]string{{os.Args[0], "-test.run=^TestRunCommandsPreservesDeadlineForGracefulExit$"}},
+		time.Second,
 		0,
 		nil,
 	)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("deadline-driven graceful exit was accepted: %v", err)
+	}
+}
+
+func TestRunCommandsRejectsImmediateSuccessfulExit(t *testing.T) {
+	const helperEnvironment = "MACPOWERLAB_EARLY_SUCCESS_HELPER"
+	if os.Getenv(helperEnvironment) == "1" {
+		os.Exit(0)
+	}
+
+	t.Setenv(helperEnvironment, "1")
+	err := runCommands(
+		context.Background(),
+		t.TempDir(),
+		"run",
+		"phase",
+		[][]string{{os.Args[0], "-test.run=^TestRunCommandsRejectsImmediateSuccessfulExit$"}},
+		3*time.Second,
+		0,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "exited successfully") {
+		t.Fatalf("early successful exit was accepted: %v", err)
+	}
+}
+
+func TestRunCommandsMeasuresLifetimeFromSuccessfulStart(t *testing.T) {
+	const helperEnvironment = "MACPOWERLAB_DELAYED_START_RETURN_HELPER"
+	if os.Getenv(helperEnvironment) == "1" {
+		time.Sleep(650 * time.Millisecond)
+		os.Exit(0)
+	}
+
+	t.Setenv(helperEnvironment, "1")
+	start := func(
+		ctx context.Context,
+		_ int,
+		name string,
+		args ...string,
+	) (*exec.Cmd, io.ReadCloser, io.ReadCloser, time.Time, error) {
+		cmd, stdout, stderr, err := execx.Start(ctx, name, args...)
+		if err != nil {
+			return nil, nil, nil, time.Time{}, err
+		}
+		startedAt := time.Now()
+		// Simulate a slow backend-priority restoration after the child starts.
+		time.Sleep(450 * time.Millisecond)
+		return cmd, stdout, stderr, startedAt, nil
+	}
+
+	err := runCommandsWithLifecycle(
+		context.Background(),
+		t.TempDir(),
+		"run",
+		"phase",
+		[][]string{{os.Args[0], "-test.run=^TestRunCommandsMeasuresLifetimeFromSuccessfulStart$"}},
+		650*time.Millisecond,
+		0,
+		nil,
+		start,
+		100*time.Millisecond,
+	)
+	if err != nil {
+		t.Fatalf("full-duration workload was measured after delayed restoration: %v", err)
+	}
+}
+
+func TestRunCommandsCleansStartedProcessAfterLaterValidationFailure(t *testing.T) {
+	const helperEnvironment = "MACPOWERLAB_STARTUP_CLEANUP_HELPER"
+	if os.Getenv(helperEnvironment) == "1" {
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals)
+		<-signals
+		os.Exit(0)
+	}
+
+	t.Setenv(helperEnvironment, "1")
+	started := time.Now()
+	err := runCommands(
+		context.Background(),
+		t.TempDir(),
+		"run",
+		"phase",
+		[][]string{
+			{os.Args[0], "-test.run=^TestRunCommandsCleansStartedProcessAfterLaterValidationFailure$"},
+			{},
+		},
+		5*time.Second,
+		0,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "workload command 2 is empty") {
+		t.Fatalf("err=%v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 4*time.Second {
+		t.Fatalf("startup cleanup took %s", elapsed)
+	}
+}
+
+func TestWorkloadExitedTooEarlyUsesToleranceAndExitSnapshot(t *testing.T) {
+	exitErr := errors.New("exit status 1")
+	tests := []struct {
+		name            string
+		waitErr         error
+		contextEnded    bool
+		runContextEnded bool
+		elapsed         time.Duration
+		expected        time.Duration
+		want            bool
+	}{
+		{name: "inside early window", elapsed: 749 * time.Millisecond, expected: time.Second, want: true},
+		{name: "tolerance boundary", elapsed: 750 * time.Millisecond, expected: time.Second},
+		{name: "child failed", waitErr: exitErr, elapsed: time.Millisecond, expected: time.Second},
+		{name: "parent ended", contextEnded: true, elapsed: time.Millisecond, expected: time.Second},
+		{name: "sibling cancellation", runContextEnded: true, elapsed: time.Millisecond, expected: time.Second},
+		{name: "short expected duration", elapsed: time.Millisecond, expected: earlyExitTolerance},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := workloadExitedTooEarly(
+				test.waitErr,
+				test.contextEnded,
+				test.runContextEnded,
+				test.elapsed,
+				test.expected,
+			)
+			if got != test.want {
+				t.Fatalf("got=%t want=%t", got, test.want)
+			}
+		})
+	}
+}
+
+func TestCappedLogWriterRetainsPrefixAndContinuesDraining(t *testing.T) {
+	var destination bytes.Buffer
+	writer := newCappedLogWriter(&destination, 8)
+	input := []byte("abcdefghijkl")
+	written, err := writer.Write(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written != len(input) {
+		t.Fatalf("consumed=%d want=%d", written, len(input))
+	}
+	if written, err := writer.Write([]byte("more")); err != nil || written != 4 {
+		t.Fatalf("overflow write consumed=%d error=%v", written, err)
+	}
+	retained, truncated, writeErr := writer.state()
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if retained != 8 || !truncated || destination.String() != "abcdefgh" {
+		t.Fatalf(
+			"retained=%d truncated=%v destination=%q",
+			retained,
+			truncated,
+			destination.String(),
+		)
+	}
+}
+
+func TestCappedLogWriterDrainsAfterDestinationFailure(t *testing.T) {
+	expected := errors.New("disk full")
+	writer := newCappedLogWriter(errorWriter{err: expected}, 64)
+	input := bytes.Repeat([]byte("x"), 1024)
+	written, err := writer.Write(input)
+	if err != nil || written != len(input) {
+		t.Fatalf("consumed=%d error=%v", written, err)
+	}
+	written, err = writer.Write(input)
+	if err != nil || written != len(input) {
+		t.Fatalf("post-failure consumed=%d error=%v", written, err)
+	}
+	_, _, writeErr := writer.state()
+	if !errors.Is(writeErr, expected) {
+		t.Fatalf("stored error=%v want=%v", writeErr, expected)
+	}
+}
+
+type errorWriter struct{ err error }
+
+func (w errorWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestRunCommandsCapsCombinedOutputAndMarksTruncation(t *testing.T) {
+	const helperEnvironment = "MACPOWERLAB_NOISY_WORKLOAD_HELPER"
+	if os.Getenv(helperEnvironment) == "1" {
+		payload := bytes.Repeat([]byte("x"), 256<<10)
+		_, _ = os.Stdout.Write(payload)
+		_, _ = os.Stderr.Write(payload)
+		os.Exit(0)
+	}
+
+	t.Setenv(helperEnvironment, "1")
+	const limit = int64(64)
+	sessionDir := t.TempDir()
+	err := runCommandsWithLifecycleAndLogLimit(
+		context.Background(),
+		sessionDir,
+		"run",
+		"phase",
+		[][]string{{os.Args[0], "-test.run=^TestRunCommandsCapsCombinedOutputAndMarksTruncation$"}},
+		earlyExitTolerance,
+		0,
+		nil,
+		priority.StartNormalizedAt,
+		100*time.Millisecond,
+		limit,
+	)
+	var limitErr *workloadOutputLimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("error=%v want workloadOutputLimitError", err)
+	}
+	if limitErr.Limit != limit {
+		t.Fatalf("limit=%d want=%d", limitErr.Limit, limit)
+	}
+	path := filepath.Join(sessionDir, "workloads", "run", "phase_1.log")
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	marker := workloadTruncationMarker(limit)
+	if len(data) != int(limit)+len(marker) {
+		t.Fatalf("log bytes=%d want=%d", len(data), int(limit)+len(marker))
+	}
+	if !strings.HasSuffix(string(data), marker) {
+		t.Fatalf("log lacks truncation marker: %q", data)
+	}
+}
+
+func TestRunCommandsRejectsInvalidLogLimit(t *testing.T) {
+	err := runCommandsWithLifecycleAndLogLimit(
+		context.Background(),
+		t.TempDir(),
+		"run",
+		"phase",
+		[][]string{{"/usr/bin/true"}},
+		earlyExitTolerance,
+		0,
+		nil,
+		priority.StartNormalizedAt,
+		100*time.Millisecond,
+		0,
+	)
+	if err == nil || !strings.Contains(err.Error(), "log limit") {
+		t.Fatalf("error=%v", err)
 	}
 }
 

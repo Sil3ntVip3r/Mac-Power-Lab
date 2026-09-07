@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/config"
+	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/model"
 )
 
 func TestPositiveInt(t *testing.T) {
@@ -160,6 +163,129 @@ func TestLoadRuntimeConfigUsesSelectedDataDirectory(t *testing.T) {
 	}
 }
 
+func TestBenchmarkCLIOptionsHonorExplicitNativePaths(t *testing.T) {
+	root := filepath.Join(string(filepath.Separator), "project", "root")
+	tests := []struct {
+		name       string
+		args       []string
+		wantNative string
+		wantBin    string
+	}{
+		{
+			name:       "project defaults",
+			wantNative: filepath.Join(root, "native"),
+			wantBin:    filepath.Join(root, "bin", "native"),
+		},
+		{
+			name:       "both explicit",
+			args:       []string{"--native-dir", "custom/source", "--native-bin-dir", "custom/bin"},
+			wantNative: "custom/source",
+			wantBin:    "custom/bin",
+		},
+		{
+			name:       "source only",
+			args:       []string{"--native-dir=custom/source"},
+			wantNative: "custom/source",
+			wantBin:    filepath.Join(root, "bin", "native"),
+		},
+		{
+			name:       "binary only",
+			args:       []string{"--native-bin-dir=custom/bin"},
+			wantNative: filepath.Join(root, "native"),
+			wantBin:    "custom/bin",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cfg := config.Default()
+			fs := flag.NewFlagSet("benchmark", flag.ContinueOnError)
+			bindings := commonFlags(fs, &cfg)
+			if err := fs.Parse(test.args); err != nil {
+				t.Fatal(err)
+			}
+			if err := bindings.apply(fs); err != nil {
+				t.Fatal(err)
+			}
+			options := benchmarkCLIOptions(fs, cfg, root, 4096, "extreme")
+			if options.NativeDir != test.wantNative || options.BinDir != test.wantBin {
+				t.Fatalf("options paths=(%q, %q) want=(%q, %q)", options.NativeDir, options.BinDir, test.wantNative, test.wantBin)
+			}
+			if options.MemoryMB != 4096 || options.GPUProfile != "extreme" || options.ProcessNice != cfg.Runtime.ProcessNice {
+				t.Fatalf("options=%+v", options)
+			}
+		})
+	}
+}
+
+func TestExternalWorkContextHelpersRejectNilParent(t *testing.T) {
+	if err := ensureSudoContext(nil, true); err == nil {
+		t.Fatal("expected sudo nil-parent error")
+	}
+	if err := applyConfiguredPriority(nil, model.RuntimeSettings{}); err == nil {
+		t.Fatal("expected priority nil-parent error")
+	}
+}
+
+func TestSignalContextSupportsExplicitCancellation(t *testing.T) {
+	ctx, cancel := signalContext()
+	cancel()
+	select {
+	case <-ctx.Done():
+		if err := ctx.Err(); err != context.Canceled {
+			t.Fatalf("signal context error=%v want canceled", err)
+		}
+	default:
+		t.Fatal("signal context was not canceled")
+	}
+}
+
+func TestResolveServePathsPreservesCallerPathsAndRootsResources(t *testing.T) {
+	callerDir := filepath.Join(t.TempDir(), "caller")
+	resourceRoot := filepath.Join(t.TempDir(), "resources")
+	cfg := config.Default()
+	cfg.DataDir = filepath.Join("state", "data")
+	cfg.LegacyDir = "legacy"
+	cfg.NativeDir = "native"
+	cfg.NativeBinDir = filepath.Join("bin", "native")
+	tokenFile := filepath.Join("state", "auth", "api.token")
+
+	if err := resolveServePaths(callerDir, resourceRoot, &cfg, &tokenFile); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DataDir != filepath.Join(callerDir, "state", "data") {
+		t.Fatalf("data directory=%q", cfg.DataDir)
+	}
+	if tokenFile != filepath.Join(callerDir, "state", "auth", "api.token") {
+		t.Fatalf("token file=%q", tokenFile)
+	}
+	if cfg.LegacyDir != filepath.Join(resourceRoot, "legacy") {
+		t.Fatalf("legacy directory=%q", cfg.LegacyDir)
+	}
+	if cfg.NativeDir != filepath.Join(resourceRoot, "native") {
+		t.Fatalf("native directory=%q", cfg.NativeDir)
+	}
+	if cfg.NativeBinDir != filepath.Join(resourceRoot, "bin", "native") {
+		t.Fatalf("native bin directory=%q", cfg.NativeBinDir)
+	}
+}
+
+func TestRunServeDoesNotChangeGlobalWorkingDirectory(t *testing.T) {
+	data, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	start := strings.Index(text, "func runServe(")
+	end := strings.Index(text, "func runLegacy(")
+	if start < 0 || end <= start {
+		t.Fatal("could not locate runServe source")
+	}
+	if strings.Contains(text[start:end], "os.Chdir(") {
+		t.Fatal("runServe must not mutate the process working directory")
+	}
+}
+
 func TestSupportPackCreatesSanitizedArchive(t *testing.T) {
 	dataDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dataDir, "api.token"), []byte("secret"), 0o600); err != nil {
@@ -182,5 +308,67 @@ func TestSupportPackCreatesSanitizedArchive(t *testing.T) {
 	}
 	if info.Size() == 0 {
 		t.Fatal("support archive is empty")
+	}
+}
+
+func TestParseParityCommandOptionsPlacesImplicitOutputUnderDataDir(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "private-data")
+	options, err := parseParityCommandOptions([]string{
+		"--data-dir", dataDir,
+		"--iterations", "4",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.cfg.DataDir != dataDir {
+		t.Fatalf("data dir=%q want=%q", options.cfg.DataDir, dataDir)
+	}
+	wantOutput := filepath.Join(dataDir, "parity_report.json")
+	if options.output != wantOutput {
+		t.Fatalf("output=%q want=%q", options.output, wantOutput)
+	}
+	if options.iterations != 4 {
+		t.Fatalf("iterations=%d want=4", options.iterations)
+	}
+}
+
+func TestParseParityCommandOptionsPreservesExplicitOutput(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "private-data")
+	explicit := filepath.Join(t.TempDir(), "explicit.json")
+	options, err := parseParityCommandOptions([]string{
+		"--output", explicit,
+		"--data-dir", dataDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if options.output != explicit {
+		t.Fatalf("output=%q want=%q", options.output, explicit)
+	}
+}
+
+func TestParseParityCommandOptionsRejectsIterationBounds(t *testing.T) {
+	for _, value := range []string{"0", "101"} {
+		if _, err := parseParityCommandOptions([]string{"--iterations", value}); err == nil {
+			t.Fatalf("iterations=%s unexpectedly accepted", value)
+		}
+	}
+}
+
+func TestRunParseRejectsOversizedInputsBeforeParsing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "oversized-input")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, maxParseInputBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"plist", "powermetrics", "legacy-csv"} {
+		t.Run(kind, func(t *testing.T) {
+			err := runParse([]string{kind, path})
+			if err == nil || !strings.Contains(err.Error(), "input limit") {
+				t.Fatalf("error=%v want bounded-input rejection", err)
+			}
+		})
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"runtime"
 	"sort"
 	"strings"
@@ -27,11 +26,23 @@ type BatteryDiagnostics struct {
 	Warnings []string
 }
 
+// BatteryFieldAvailability records whether parity-relevant values were
+// actually present and decoded. A measured zero remains available.
+type BatteryFieldAvailability struct {
+	Percent      bool
+	NetWatts     bool
+	VoltageV     bool
+	CurrentA     bool
+	TemperatureC bool
+	AdapterWatts bool
+}
+
 // BatterySnapshot is one battery/adapter collection plus source diagnostics.
 type BatterySnapshot struct {
-	Battery     model.BatterySample
-	Adapter     model.AdapterSample
-	Diagnostics BatteryDiagnostics
+	Battery      model.BatterySample
+	Adapter      model.AdapterSample
+	Availability BatteryFieldAvailability
+	Diagnostics  BatteryDiagnostics
 }
 
 // BatteryCollector reads AppleSmartBattery, AppleSmartBatteryBank, and pmset.
@@ -144,7 +155,10 @@ func (BatteryCollector) CollectDetailed(ctx context.Context) (BatterySnapshot, e
 		snapshot.Diagnostics.Status["pmset_batt"] = "ok"
 	}
 
-	snapshot.Battery, snapshot.Adapter = parseBatteryData(root, banks, pmset, now)
+	var unitWarnings []string
+	snapshot.Battery, snapshot.Adapter, snapshot.Availability, unitWarnings =
+		parseBatteryDataDetailed(root, banks, pmset, now)
+	snapshot.Diagnostics.Warnings = append(snapshot.Diagnostics.Warnings, unitWarnings...)
 	return snapshot, nil
 }
 
@@ -185,8 +199,20 @@ func parseBatteryData(
 	pmset string,
 	collectedAt time.Time,
 ) (model.BatterySample, model.AdapterSample) {
+	battery, adapter, _, _ := parseBatteryDataDetailed(root, banks, pmset, collectedAt)
+	return battery, adapter
+}
+
+func parseBatteryDataDetailed(
+	root map[string]any,
+	banks []any,
+	pmset string,
+	collectedAt time.Time,
+) (model.BatterySample, model.AdapterSample, BatteryFieldAvailability, []string) {
 	battery := model.BatterySample{CollectedAt: collectedAt}
 	adapter := model.AdapterSample{}
+	availability := BatteryFieldAvailability{}
+	var warnings []string
 	combined := make([]any, 0, 1+len(banks))
 	combined = append(combined, root)
 	combined = append(combined, banks...)
@@ -203,22 +229,51 @@ func parseBatteryData(
 	battery.State = parseBatteryState(pmset, battery.ExternalConnected, battery.Charging)
 	if percent, ok := percentFromPMSet(pmset); ok {
 		battery.Percent = percent
+		availability.Percent = true
 	} else {
 		battery.Percent = asFloat(first(root, "CurrentCapacity"))
+		_, availability.Percent = number(direct(root, "CurrentCapacity"))
 	}
 
 	// AppleSmartBattery electrical fields are documented/observed in millivolts
 	// and milliamps. Unit conversion must not depend on magnitude: a legitimate
 	// 50 mA idle current is still 0.050 A, not 50 A.
 	battery.VoltageV = millivoltsToVolts(asFloat(first(root, "Voltage")))
+	_, availability.VoltageV = number(direct(root, "Voltage"))
 	battery.CurrentA = milliampsToAmps(asFloat(first(root, "Amperage", "InstantAmperage")))
+	_, availability.CurrentA = number(direct(root, "Amperage", "InstantAmperage"))
 	battery.NetWatts = battery.VoltageV * battery.CurrentA
-	battery.TemperatureRaw = asFloat(first(combined, "Temperature", "BatteryTemperature"))
-	battery.TemperatureC = decodeTemperature(battery.TemperatureRaw)
-	if battery.TemperatureC != 0 {
-		battery.TemperatureF = battery.TemperatureC*9/5 + 32
+	availability.NetWatts = availability.VoltageV && availability.CurrentA
+	temperature := firstSourcedBatteryValue(root, banks, "Temperature", "BatteryTemperature")
+	if temperature.present {
+		battery.TemperatureRaw = asFloat(temperature.value)
+		var available bool
+		var diagnostic string
+		battery.TemperatureC, available, diagnostic = decodeTemperature(
+			temperature.source,
+			temperature.key,
+			temperature.value,
+		)
+		if diagnostic != "" {
+			warnings = append(warnings, diagnostic)
+		}
+		availability.TemperatureC = available
+		if available {
+			battery.TemperatureF = battery.TemperatureC*9/5 + 32
+		}
 	}
-	battery.VirtualTemperatureC = decodeTemperature(asFloat(first(combined, "VirtualTemperature")))
+	virtualTemperature := firstSourcedBatteryValue(root, banks, "VirtualTemperature")
+	if virtualTemperature.present {
+		var diagnostic string
+		battery.VirtualTemperatureC, _, diagnostic = decodeTemperature(
+			virtualTemperature.source,
+			virtualTemperature.key,
+			virtualTemperature.value,
+		)
+		if diagnostic != "" {
+			warnings = append(warnings, diagnostic)
+		}
+	}
 	battery.CycleCount = asInt(first(root, "CycleCount"))
 	battery.CurrentCapacityMAh = asFloat(first(root, "AppleRawCurrentCapacity", "CurrentCapacity"))
 	battery.FullChargeCapacityMAh = asFloat(first(root, "AppleRawMaxCapacity", "MaxCapacity"))
@@ -234,11 +289,30 @@ func parseBatteryData(
 	battery.TimeToEmptyMinutes = validBatteryMinutes(asFloat(first(root, "TimeRemaining", "AvgTimeToEmpty")))
 	battery.TimeToFullMinutes = validBatteryMinutes(asFloat(first(root, "AvgTimeToFull")))
 
-	// BatteryData SystemPower is observed in watts. Telemetry fields vary by OS
-	// build, so they retain the conservative compatibility normalization.
-	battery.BMSSystemPowerW = wattsValue(first(combined, "SystemPower"))
-	battery.SystemEffectiveTotalLoadW = normalizeTelemetryPower(first(root, "SystemEffectiveTotalLoad"))
-	battery.PowerDistributionInputW = normalizeTelemetryPower(first(root, "IPDInputPower"))
+	var diagnostic string
+	// These private power fields have no published unit contract. Keep their
+	// versioned watt fields unavailable instead of promoting a same-named value
+	// from an arbitrary nested dictionary or guessing an encoding by magnitude.
+	battery.BMSSystemPowerW, diagnostic = registryBMSSystemPower(root, banks)
+	if diagnostic != "" {
+		warnings = append(warnings, diagnostic)
+	}
+	battery.SystemEffectiveTotalLoadW, diagnostic = registryTelemetryPower(
+		root,
+		"PowerTelemetryData",
+		"SystemEffectiveTotalLoad",
+	)
+	if diagnostic != "" {
+		warnings = append(warnings, diagnostic)
+	}
+	battery.PowerDistributionInputW, diagnostic = registryTelemetryPower(
+		root,
+		"PowerDistribution",
+		"IPDInputPower",
+	)
+	if diagnostic != "" {
+		warnings = append(warnings, diagnostic)
+	}
 
 	cells := positiveFinite(collectNumbers(combined, "CellVoltage"))
 	if len(cells) > 0 {
@@ -267,18 +341,30 @@ func parseBatteryData(
 			details = asMap(rawDetails)
 		}
 	}
+	directDetails := asMap(direct(root, "AdapterDetails"))
+	directRawDetails := direct(root, "AppleRawAdapterDetails")
+	if directDetails == nil {
+		if values := asSlice(directRawDetails); len(values) > 0 {
+			directDetails = asMap(values[0])
+		} else {
+			directDetails = asMap(directRawDetails)
+		}
+	}
 	if details != nil {
 		adapter.Name = asString(first(details, "Name", "Description", "Manufacturer"))
-		adapter.RatedWatts = wattsValue(first(details, "Watts"))
+		adapter.RatedWatts = asFloat(first(details, "Watts"))
 		adapter.ContractVoltageV = millivoltsToVolts(asFloat(first(details, "AdapterVoltage", "Voltage")))
 		adapter.ContractCurrentA = milliampsToAmps(asFloat(first(details, "Current")))
 		adapter.ContractWatts = adapter.ContractVoltageV * adapter.ContractCurrentA
+	}
+	if directDetails != nil {
+		_, availability.AdapterWatts = number(direct(directDetails, "Watts"))
 	}
 	adapter.Connected = battery.ExternalConnected
 	adapter.PortControllerMaxPowerW = milliwattsToWatts(
 		maxNumber(positiveFinite(collectNumbers(root, "PortControllerMaxPower"))),
 	)
-	return battery, adapter
+	return battery, adapter, availability, warnings
 }
 
 func parseBatteryState(_ string, external, charging bool) string {
@@ -327,26 +413,34 @@ func millivoltsToVolts(value float64) float64 { return value / 1000 }
 func milliampsToAmps(value float64) float64   { return value / 1000 }
 func milliwattsToWatts(value float64) float64 { return value / 1000 }
 
-func wattsValue(value any) float64 {
-	watts, ok := number(value)
-	if !ok {
-		return 0
-	}
-	return watts
+const (
+	appleSmartBatterySource       = "AppleSmartBattery"
+	batteryDataSource             = appleSmartBatterySource + ".BatteryData"
+	powerTelemetrySource          = appleSmartBatterySource + ".PowerTelemetryData"
+	powerDistributionSource       = appleSmartBatterySource + ".PowerDistribution"
+	appleSmartBatteryBankSource   = "AppleSmartBatteryBank"
+	batteryBankDataSource         = appleSmartBatteryBankSource + ".BatteryData"
+	unsupportedNestedSourceSuffix = ".nested"
+)
+
+type sourcedBatteryValue struct {
+	source  string
+	key     string
+	value   any
+	present bool
 }
 
-func normalizeTelemetryPower(value any) float64 {
-	watts, ok := number(value)
+type batteryRegistrySource struct {
+	name  string
+	value map[string]any
+}
+
+func normalizeTelemetryPower(source, key string, value any) (float64, bool, string) {
+	_, ok := number(value)
 	if !ok {
-		return 0
+		return 0, false, unavailableUnitDiagnostic(source, key, "value is not numeric")
 	}
-	// Compatibility fallback for telemetry fields seen as milliwatts on some
-	// releases and watts on others. Values above plausible Mac system power are
-	// interpreted as milliwatts.
-	if math.Abs(watts) > 500 {
-		return watts / 1000
-	}
-	return watts
+	return 0, false, unavailableUnitDiagnostic(source, key, "power unit is not documented for this registry key")
 }
 
 func maxNumber(values []float64) float64 {
@@ -359,31 +453,134 @@ func maxNumber(values []float64) float64 {
 	return maximum
 }
 
-func decodeTemperature(value float64) float64 {
-	if value == 0 {
-		return 0
+func decodeTemperature(source, key string, value any) (float64, bool, string) {
+	raw, ok := number(value)
+	if !ok {
+		return 0, false, unavailableUnitDiagnostic(source, key, "value is not numeric")
 	}
-	candidates := make([]float64, 0, 2)
-	if value > 2000 {
-		candidates = append(candidates, value/10-273.15, value/100)
-	} else if value > 200 {
-		candidates = append(candidates, value-273.15, value/10)
-	} else {
-		candidates = append(candidates, value)
+	var celsius float64
+	switch {
+	case source == appleSmartBatterySource && key == "Temperature":
+		// Apple publishes the macOS Smart Battery Temperature property in
+		// deci-Kelvin, matching the Smart Battery Data specification.
+		celsius = raw/10 - 273.15
+	case source == appleSmartBatterySource && key == "VirtualTemperature":
+		// AppleSmartBattery converts this Apple Silicon property to centi-Celsius
+		// before publishing it in the registry.
+		celsius = raw / 100
+	default:
+		return 0, false, unavailableUnitDiagnostic(source, key, "unit is not defined for this registry schema")
 	}
-	best := 0.0
-	distance := math.MaxFloat64
-	for _, candidate := range candidates {
-		if candidate < -20 || candidate > 85 {
-			continue
+	if celsius < -20 || celsius > 85 {
+		return 0, false, unavailableUnitDiagnostic(source, key, "decoded value is outside the supported battery range")
+	}
+	return celsius, true, ""
+}
+
+func registryBMSSystemPower(root map[string]any, banks []any) (float64, string) {
+	if raw, present := exactNestedValue(root, "BatteryData", "SystemPower"); present {
+		watts, _, diagnostic := normalizeTelemetryPower(batteryDataSource, "SystemPower", raw)
+		return watts, diagnostic
+	}
+	for _, bank := range banks {
+		if raw, present := exactNestedValue(asMap(bank), "BatteryData", "SystemPower"); present {
+			watts, _, diagnostic := normalizeTelemetryPower(batteryBankDataSource, "SystemPower", raw)
+			return watts, diagnostic
 		}
-		currentDistance := math.Abs(candidate - 35)
-		if currentDistance < distance {
-			best = candidate
-			distance = currentDistance
+	}
+	if _, present := findKey(root, "SystemPower"); present {
+		return 0, unavailableUnitDiagnostic(
+			appleSmartBatterySource+unsupportedNestedSourceSuffix,
+			"SystemPower",
+			"unit is not defined outside "+batteryDataSource,
+		)
+	}
+	for _, bank := range banks {
+		if _, present := findKey(bank, "SystemPower"); present {
+			return 0, unavailableUnitDiagnostic(
+				appleSmartBatteryBankSource+unsupportedNestedSourceSuffix,
+				"SystemPower",
+				"unit is not defined outside "+batteryBankDataSource,
+			)
 		}
 	}
-	return best
+	return 0, ""
+}
+
+func exactNestedValue(root map[string]any, container, key string) (any, bool) {
+	if root == nil {
+		return nil, false
+	}
+	values, ok := root[container].(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	value, present := values[key]
+	return value, present
+}
+
+func registryTelemetryPower(root map[string]any, container, key string) (float64, string) {
+	source := appleSmartBatterySource + "." + container
+	containerValue, containerPresent := directValue(root, container)
+	if containerPresent {
+		values := asMap(containerValue)
+		if values == nil {
+			return 0, unavailableUnitDiagnostic(source, key, "source is not a dictionary")
+		}
+		if raw, present := directValue(values, key); present {
+			watts, _, diagnostic := normalizeTelemetryPower(source, key, raw)
+			return watts, diagnostic
+		}
+		if _, present := findKey(values, key); present {
+			return 0, unavailableUnitDiagnostic(source+unsupportedNestedSourceSuffix, key, "unit is not defined for this registry schema")
+		}
+	}
+	if _, present := findKey(root, key); present {
+		return 0, unavailableUnitDiagnostic(appleSmartBatterySource+unsupportedNestedSourceSuffix, key, "unit is not defined outside "+source)
+	}
+	return 0, ""
+}
+
+func firstSourcedBatteryValue(root map[string]any, banks []any, keys ...string) sourcedBatteryValue {
+	sources := make([]batteryRegistrySource, 0, 1+len(banks))
+	sources = append(sources, batteryRegistrySource{name: appleSmartBatterySource, value: root})
+	for _, bank := range banks {
+		if bankMap := asMap(bank); bankMap != nil {
+			sources = append(sources, batteryRegistrySource{name: appleSmartBatteryBankSource, value: bankMap})
+		}
+	}
+
+	for _, key := range keys {
+		for _, source := range sources {
+			if value, present := directValue(source.value, key); present {
+				return sourcedBatteryValue{source: source.name, key: key, value: value, present: true}
+			}
+			if value, present := findKey(source.value, key); present {
+				return sourcedBatteryValue{
+					source:  source.name + unsupportedNestedSourceSuffix,
+					key:     key,
+					value:   value,
+					present: true,
+				}
+			}
+		}
+	}
+	return sourcedBatteryValue{}
+}
+
+func directValue(root map[string]any, wanted string) (any, bool) {
+	if root == nil {
+		return nil, false
+	}
+	value, present := root[wanted]
+	return value, present
+}
+
+func unavailableUnitDiagnostic(source, key, reason string) string {
+	if source == "" {
+		source = "unknown battery source"
+	}
+	return fmt.Sprintf("%s.%s unavailable: %s", source, key, reason)
 }
 
 func shortError(err error) string {
