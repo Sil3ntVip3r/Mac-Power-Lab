@@ -44,6 +44,11 @@ type BatterySample struct {
 	SystemEffectiveTotalLoadW float64   `json:"system_effective_total_load_w,omitempty"`
 	PowerDistributionInputW   float64   `json:"power_distribution_input_w,omitempty"`
 	CollectedAt               time.Time `json:"collected_at"`
+
+	// Source/JSON presence is private metadata, not a new v1 wire element.
+	currentAPresence  measurementPresence
+	netWattsPresence  measurementPresence
+	cellDeltaPresence measurementPresence
 }
 
 // AdapterSample describes the USB-C/charger contract and estimated live output.

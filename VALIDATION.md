@@ -38,3 +38,29 @@ swift build --package-path swiftui
 ```
 
 The final three commands must run on macOS. `scripts/validate_on_mac.sh` additionally exercises sudo-backed sensors, parity, safe monitoring, and full monitoring on real hardware.
+
+## Battery presentation regression (no sensors)
+
+The Go regression exercises battery parsing, sample composition, status JSON,
+and JSONL flush/readback with synthetic inputs. Its optional fixture output is
+consumed by the actual Swift model and presentation tests. Use a fresh private
+directory so earlier evidence is preserved:
+
+```bash
+umask 077
+BATTERY_TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/macpowerlab-battery-test.XXXXXX")
+export MPL_BATTERY_PRESENTATION_FIXTURES="$BATTERY_TEST_DIR/fixtures.json"
+GOTOOLCHAIN=local GOPROXY=off GOSUMDB=off \
+  GOCACHE="$BATTERY_TEST_DIR/go-cache" \
+  go test -count=1 ./internal/model ./internal/collector -run 'TestBattery(JSON|Presentation)' && \
+  xcrun swift test --package-path swiftui \
+    --scratch-path "$BATTERY_TEST_DIR/swift-build" \
+    --cache-path "$BATTERY_TEST_DIR/swift-cache" \
+    --config-path "$BATTERY_TEST_DIR/swift-config" \
+    --security-path "$BATTERY_TEST_DIR/swift-security"
+```
+
+Both commands must exit zero, including the Go-to-Swift fixture test. Without
+`MPL_BATTERY_PRESENTATION_FIXTURES`, that cross-language test explicitly skips;
+such a run alone does not establish the serialization-to-display regression.
+This synthetic check does not replace hardware or app-launch validation.

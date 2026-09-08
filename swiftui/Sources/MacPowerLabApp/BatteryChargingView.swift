@@ -26,7 +26,7 @@ struct BatteryChargingView: View {
                         MonitorMetricCard(
                             title: "Battery Flow",
                             value: MPLFormat.watts(sample.battery.netW),
-                            subtitle: sample.battery.charging == true ? "Battery accepting energy" : "Battery supplying energy",
+                            subtitle: sample.battery.flowSubtitle,
                             systemImage: "arrow.left.arrow.right"
                         )
                         MonitorMetricCard(

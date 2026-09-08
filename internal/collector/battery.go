@@ -238,9 +238,15 @@ func parseBatteryDataDetailed(
 	// AppleSmartBattery electrical fields are documented/observed in millivolts
 	// and milliamps. Unit conversion must not depend on magnitude: a legitimate
 	// 50 mA idle current is still 0.050 A, not 50 A.
-	battery.VoltageV = millivoltsToVolts(asFloat(first(root, "Voltage")))
+	voltage, voltageNumeric := number(first(root, "Voltage"))
+	if voltageNumeric {
+		battery.VoltageV = millivoltsToVolts(voltage)
+	}
 	_, availability.VoltageV = number(direct(root, "Voltage"))
-	battery.CurrentA = milliampsToAmps(asFloat(first(root, "Amperage", "InstantAmperage")))
+	current, currentNumeric := number(first(root, "Amperage", "InstantAmperage"))
+	if currentNumeric {
+		battery.CurrentA = milliampsToAmps(current)
+	}
 	_, availability.CurrentA = number(direct(root, "Amperage", "InstantAmperage"))
 	battery.NetWatts = battery.VoltageV * battery.CurrentA
 	availability.NetWatts = availability.VoltageV && availability.CurrentA
@@ -321,6 +327,14 @@ func parseBatteryDataDetailed(
 		battery.CellVoltageMaxMV = cells[len(cells)-1]
 		battery.CellVoltageDeltaMV = battery.CellVoltageMaxMV - battery.CellVoltageMinMV
 	}
+	// Preserve the existing source selection and formulas, but carry individual
+	// evidence to JSON. Invalid recursive aliases must not become available
+	// zeros merely because another direct alias or the overall collector is OK.
+	battery.SetPresentationAvailability(
+		availability.CurrentA && currentNumeric,
+		availability.NetWatts && currentNumeric && voltageNumeric,
+		len(cells) > 1, // A cell-to-cell delta needs two usable measurements.
+	)
 	qmax := positiveFinite(collectNumbers(combined, "Qmax"))
 	if len(qmax) > 1 {
 		sort.Float64s(qmax)

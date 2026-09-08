@@ -2,7 +2,8 @@ import SwiftUI
 
 enum MPLFormat {
     static func watts(_ value: Double?) -> String {
-        value.map { String(format: "%.2f W", $0) } ?? "n/a"
+        guard let value, value.isFinite else { return "n/a" }
+        return String(format: "%.2f W", value)
     }
 
     static func percent(_ value: Double?) -> String {
@@ -34,7 +35,8 @@ enum MPLFormat {
     }
 
     static func amps(_ value: Double?) -> String {
-        value.map { String(format: "%.3f A", $0) } ?? "n/a"
+        guard let value, value.isFinite else { return "n/a" }
+        return String(format: "%.3f A", value)
     }
 
     static func megahertz(_ value: Double?) -> String {
@@ -42,7 +44,8 @@ enum MPLFormat {
     }
 
     static func millivolts(_ value: Double?) -> String {
-        value.map { String(format: "%.1f mV", $0) } ?? "n/a"
+        guard let value, value.isFinite else { return "n/a" }
+        return String(format: "%.1f mV", value)
     }
 
     static func milliampHours(_ value: Double?) -> String {

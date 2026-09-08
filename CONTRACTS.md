@@ -17,6 +17,16 @@ Changes that remove or reinterpret existing fields require a new schema version.
 
 `macpowerlab.session.v1` now permits the additive `runtime_settings` property. New monitoring sessions always include it; readers of older session documents must continue to accept its absence. The standalone settings schema is strict and rejects unknown fields, invalid profile identifiers, out-of-range values, and inconsistent logging state.
 
+The existing optional battery numbers `current_a`, `net_w`, and
+`cell_voltage_delta_mv` retain their names, numeric types, units, and formulas.
+An available zero is serialized as `0`; unavailable values remain omitted.
+Availability is field-specific source evidence, not general collector health;
+cell delta requires at least two usable positive finite cell readings. No
+presence metadata is added to the wire. Explicit numeric presence survives
+JSONL readback, while absent or null
+historical values remain unavailable. Unmarked zero values constructed by older
+Go callers retain their previous omission behavior.
+
 ## Timestamped cumulative reports
 
 Each report request captures flushed JSONL byte boundaries and generates an immutable artifact under:

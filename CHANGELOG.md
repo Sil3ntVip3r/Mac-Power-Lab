@@ -5,6 +5,7 @@ All notable changes to Mac Power Lab are documented here. Detailed historical no
 ## [Unreleased]
 
 ### Fixed
+- Preserved measured zero battery current, net watts, and equal-cell voltage delta through JSON persistence and SwiftUI display without treating missing historical or unavailable fields as zero. Battery Flow now distinguishes positive, negative, zero, and unavailable finite net flow independently of the charging flag.
 - Made legacy `--once --log FILE` synchronously collect requested `powermetrics` data and write exactly one CSV sample without changing bare `--once` or creating debug sidecars.
 - Made parity accept the active legacy battery-amperage column while retaining the historical alias, strictly validate compared CSV fields, require successful Go and legacy `powermetrics` samples, and bound both collectors under one cancelable iteration context.
 - Removed temporary self-committing pull-request workflows, kept CI read-only, and added legacy Python, manifest, and macOS diagnostics regressions to the standard validation path.

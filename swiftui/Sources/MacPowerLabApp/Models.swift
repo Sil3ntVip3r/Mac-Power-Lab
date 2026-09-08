@@ -122,6 +122,13 @@ struct BatterySample: Codable {
     let systemEffectiveTotalLoadW: Double?
     let powerDistributionInputW: Double?
 
+    var flowSubtitle: String {
+        guard let netW, netW.isFinite else { return "Battery flow unavailable" }
+        if netW > 0 { return "Battery accepting energy" }
+        if netW < 0 { return "Battery supplying energy" }
+        return "No net battery flow"
+    }
+
     enum CodingKeys: String, CodingKey {
         case percent, state, charging
         case powerSource = "power_source"
