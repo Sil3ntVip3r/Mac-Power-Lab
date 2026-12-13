@@ -87,6 +87,17 @@ log finalization. Live-only sessions retain benchmark records. Recording and
 store close errors are reported separately from ordinary cancellation. A write
 attempt alone does not guarantee persistence through I/O failure or process death.
 
+## Native workload exit status
+
+If CPU thread creation fails, the workload stops and joins every worker
+it started before returning a nonzero exit status. If a Metal command
+fails, the GPU workload waits for the rest of the submitted batch, counts
+only successful commands and exits nonzero. SIGINT or SIGTERM alone
+still requests a graceful stop with exit status zero.
+
+The controller can still miss a native failure when cancellation races
+with child exit. Preserving both errors is deferred to Batch 2B.
+
 ## Benchmark priority evidence
 
 Benchmark phases record an additive priority observation while workload processes are alive. Each final `test_run` stores the requested and observed backend nice value plus the PID, label, and observed nice value of every workload process. Reports surface this evidence so benchmark neutrality can be verified without manually catching short-lived processes with `ps`.

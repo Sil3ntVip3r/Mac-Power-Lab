@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -201,5 +202,62 @@ func TestPublishNativeWorkloadsRollsBackRenameFailure(t *testing.T) {
 		if strings.HasPrefix(entry.Name(), ".native-backup-") {
 			t.Fatalf("rollback retained backup directory %q", entry.Name())
 		}
+	}
+}
+
+func TestNativeWorkloadStatus(t *testing.T) {
+	for _, kind := range []string{"cpu", "gpu"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			bin := t.TempDir() + "/fake"
+			args := []string{"-I../../native", "-o", bin}
+			if kind == "gpu" {
+				args = append(args, "-fobjc-arc", "-framework", "Foundation", "testdata/gpu.m")
+			} else {
+				args = append(args, "testdata/cpu.c")
+			}
+			if out, err := exec.CommandContext(ctx, "/usr/bin/clang", args...).CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			for _, mode := range []string{"-1", "-2", "-15", "0", "2"} {
+				if kind == "gpu" && mode == "0" {
+					continue
+				}
+				t.Run(mode, func(t *testing.T) {
+					profile := "3"
+					if kind == "gpu" {
+						profile = "high"
+					}
+					cmd := exec.CommandContext(ctx, bin, "1", profile, mode)
+					out, err := cmd.CombinedOutput()
+					failure := mode == "0" || mode == "2"
+					running := "0"
+					if mode == "-1" {
+						running = "1"
+					}
+					count := "3"
+					if failure {
+						count = mode
+					}
+					want := "created=" + count + " joined=" + count + " running=" + running
+					diag := "Failed to create thread " + mode
+					if kind == "gpu" {
+						want = "submitted=3 waited=3 running=" + running
+						diag = "GPU command error: injected"
+						completed := "3"
+						if failure {
+							completed = "2"
+						}
+						if !strings.Contains(string(out), "Done. GPU command buffers completed: "+completed+"\n") {
+							t.Errorf("incorrect count: %s", out)
+						}
+					}
+					if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() < 0 || (err != nil) != failure || !strings.Contains(string(out), want) || (failure && !strings.Contains(string(out), diag)) {
+						t.Fatalf("exit %v want %s: %s", err, want, out)
+					}
+				})
+			}
+		})
 	}
 }

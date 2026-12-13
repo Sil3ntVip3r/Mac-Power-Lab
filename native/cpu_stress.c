@@ -82,12 +82,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    int status = 0;
     for (int i = 0; i < threads; i++) {
         args[i].id = i;
         args[i].seconds = seconds;
         if (pthread_create(&tids[i], NULL, worker, &args[i]) != 0) {
             fprintf(stderr, "Failed to create thread %d\n", i);
             keep_running = 0;
+            status = 1;
             threads = i;
             break;
         }
@@ -98,5 +100,5 @@ int main(int argc, char **argv) {
     printf("Done. sink=%f\n", global_sink);
     free(tids);
     free(args);
-    return 0;
+    return status;
 }
