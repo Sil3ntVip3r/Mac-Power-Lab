@@ -122,3 +122,55 @@ func TestBatteryJSONRejectsInvalidNumbers(t *testing.T) {
 		}
 	}
 }
+
+func TestBatteryJSONTemperaturePresence(t *testing.T) {
+	for key, receiver := range map[string]any{
+		"temperature_c": &BatterySample{}, "temperature_f": &BatterySample{}, "temperature_raw": &BatterySample{}, "virtual_temperature_c": &BatterySample{},
+		"battery_trend_c_per_min": &ThermalSample{}, "max_battery_temp_c": &SessionSummary{},
+	} {
+		t.Run(key, func(t *testing.T) {
+			for _, tc := range []struct{ value, want string }{
+				{"", ""}, {"-5", "-5"}, {"0", "0"}, {"", "0"}, {"null", ""}, {"", ""}, {"12", "12"},
+			} {
+				input := "{}"
+				if tc.value != "" {
+					input = `{"` + key + `":` + tc.value + `}`
+				}
+				if err := json.Unmarshal([]byte(input), receiver); err != nil {
+					t.Fatal(err)
+				}
+				data, err := json.Marshal(receiver)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal(data, &fields); err != nil {
+					t.Fatal(err)
+				}
+				if string(fields[key]) != tc.want {
+					t.Fatalf("%s => %s, want %q", input, data, tc.want)
+				}
+			}
+			if err := json.Unmarshal([]byte(`{"`+key+`":false}`), receiver); err == nil {
+				t.Fatal("accepted boolean")
+			}
+		})
+	}
+}
+
+func TestBatteryJSONNonfiniteTemperatures(t *testing.T) {
+	for _, v := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		b := BatterySample{TemperatureC: v, TemperatureF: v, TemperatureRaw: v, VirtualTemperatureC: v}
+		b.SetTemperatureAvailability(true, true, true, true)
+		var s SessionSummary
+		s.SetMaxBatteryTempC(v)
+		var thermal ThermalSample
+		thermal.SetBatteryTrendCPerMin(v)
+		if b.HasTemperatureC() || s.HasMaxBatteryTempC() || thermal.HasBatteryTrend() {
+			t.Fatal("nonfinite measurement marked available")
+		}
+		if _, err := json.Marshal([]any{b, s, thermal}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

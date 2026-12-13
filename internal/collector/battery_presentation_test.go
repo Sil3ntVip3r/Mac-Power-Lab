@@ -33,6 +33,10 @@ func TestBatteryPresentationJSON(t *testing.T) {
 		expectedDeltaMV float64
 		cellBoundsMV    [2]float64
 	}{
+		{"physical_zero", map[string]any{"Temperature": 2731.5}, nil, [3]bool{}, 0, [2]float64{}},
+		{"virtual_zero", map[string]any{"VirtualTemperature": 0}, nil, [3]bool{}, 0, [2]float64{}},
+		{"negative", map[string]any{"Temperature": 2721.5}, nil, [3]bool{}, 0, [2]float64{}},
+		{"positive", map[string]any{"Temperature": 3001.5}, nil, [3]bool{}, 0, [2]float64{}},
 		{"available_zero", map[string]any{"Voltage": 12000, "Amperage": 0, "CellVoltage": []any{4000, 4000}}, nil, [3]bool{true, true, true}, 0, [2]float64{4000, 4000}},
 		{"current_only_zero", map[string]any{"Amperage": 0}, nil, [3]bool{true, false, false}, 0, [2]float64{}},
 		{"bank_equal_cells", map[string]any{}, []any{map[string]any{"CellVoltage": []any{4000, 4000}}}, [3]bool{false, false, true}, 0, [2]float64{4000, 4000}},
@@ -73,6 +77,9 @@ func TestBatteryPresentationJSON(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Exercise real composition and copying without starting any collectors.
+			if tc.name == "physical_zero" {
+				manager.updateThermal(now.Add(-time.Minute), battery)
+			}
 			sample := manager.compose(now, "presentation", "", battery, adapter,
 				PowermetricsSnapshot{Timestamp: now, Status: "ok"}, nil,
 				map[string]string{"apple_smart_battery": "ok"}, warnings)
@@ -162,5 +169,66 @@ func TestBatteryPresentationPreservesSystemPowerRejection(t *testing.T) {
 	if strings.Contains(string(raw), "bms_system_power_w") || !strings.Contains(strings.Join(warnings, "\n"),
 		"AppleSmartBattery.BatteryData.SystemPower unavailable: power unit is not documented for this registry key") {
 		t.Fatalf("undocumented SystemPower safeguard changed")
+	}
+}
+
+func TestBatteryPresentationTemperatureDiagnostics(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		root   map[string]any
+		reason string
+		raw    bool
+	}{
+		{"missing", map[string]any{"VirtualTemperature": 3400}, "property missing", false},
+		{"null", map[string]any{"Temperature": nil}, "not numeric", false},
+		{"boolean", map[string]any{"Temperature": true}, "not numeric", false},
+		{"nan", map[string]any{"Temperature": math.NaN()}, "not numeric", false},
+		{"infinity", map[string]any{"Temperature": math.Inf(1)}, "not numeric", false},
+		{"raw zero", map[string]any{"Temperature": 0}, "outside the supported", true},
+		{"too hot", map[string]any{"Temperature": 3600}, "outside the supported", true},
+		{"alias", map[string]any{"BatteryTemperature": 2731.5}, "unit is not defined", true},
+		{"nested", map[string]any{"BatteryData": map[string]any{"Temperature": 2731.5}}, "unit is not defined", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.root["Voltage"] = 12000
+			b, _, available, warnings := parseBatteryDataDetailed(tc.root, nil, "", time.Unix(1, 0))
+			if b.HasTemperatureC() || available.TemperatureC || b.VoltageV != 12 || len(warnings) != 1 || !containsWarning(warnings, tc.reason) {
+				t.Fatalf("battery=%+v warnings=%v", b, warnings)
+			}
+			data, err := json.Marshal(b)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(data, &fields); err != nil {
+				t.Fatal(err)
+			}
+			if fields["temperature_c"] != nil || fields["temperature_f"] != nil || (fields["temperature_raw"] != nil) != tc.raw {
+				t.Fatalf("unexpected signals: %s", data)
+			}
+		})
+	}
+}
+
+func TestBatteryPresentationThermalTrend(t *testing.T) {
+	m := &Manager{}
+	for _, tc := range []struct {
+		minute int
+		raw    any
+		state  string
+		trend  float64
+	}{
+		{0, nil, "", 0}, {1, 2721.5, "", 0}, {2, 2731.5, "rising", 1}, {3, nil, "", 0},
+		{4, 2721.5, "stable", 0}, {5, 2711.5, "falling", -0.25}, {11, 3151.5, "", 0},
+	} {
+		now := time.Unix(int64(tc.minute*60), 0)
+		b, a, _, warnings := parseBatteryDataDetailed(map[string]any{"Temperature": tc.raw}, nil, "", now)
+		s := m.compose(now, "test", "", b, a, PowermetricsSnapshot{Timestamp: now}, nil, nil, warnings)
+		if s.Thermal.BatteryState != tc.state || s.Thermal.HasBatteryTrend() != (tc.state != "") || s.Thermal.BatteryTrendCPerMin != tc.trend {
+			t.Errorf("minute %d: %+v", tc.minute, s.Thermal)
+		}
+		if containsWarning(s.Warnings, "battery temperature high:") != (tc.minute == 11) {
+			t.Errorf("minute %d warnings=%v", tc.minute, s.Warnings)
+		}
 	}
 }

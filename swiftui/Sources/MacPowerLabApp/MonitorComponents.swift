@@ -26,6 +26,11 @@ enum MPLFormat {
         value.map { String(format: "%.1f °C", $0) } ?? "n/a"
     }
 
+    static func temperatureTrend(_ value: Double?) -> String {
+        guard let value, value.isFinite else { return "n/a" }
+        return String(format: "%.2f °C/min", value)
+    }
+
     static func fahrenheit(_ value: Double?) -> String {
         value.map { String(format: "%.1f °F", $0) } ?? "n/a"
     }

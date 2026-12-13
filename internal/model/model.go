@@ -46,9 +46,13 @@ type BatterySample struct {
 	CollectedAt               time.Time `json:"collected_at"`
 
 	// Source/JSON presence is private metadata, not a new v1 wire element.
-	currentAPresence  measurementPresence
-	netWattsPresence  measurementPresence
-	cellDeltaPresence measurementPresence
+	currentAPresence            measurementPresence
+	netWattsPresence            measurementPresence
+	cellDeltaPresence           measurementPresence
+	temperatureCPresence        measurementPresence
+	temperatureFPresence        measurementPresence
+	temperatureRawPresence      measurementPresence
+	virtualTemperatureCPresence measurementPresence
 }
 
 // AdapterSample describes the USB-C/charger contract and estimated live output.
@@ -87,6 +91,8 @@ type ThermalSample struct {
 	BatteryTrendCPerMin float64 `json:"battery_trend_c_per_min,omitempty"`
 	Summary             string  `json:"summary,omitempty"`
 	Source              string  `json:"source,omitempty"`
+
+	trendPresence measurementPresence
 }
 
 // ProcessActivity is one task or resource-coalition activity sample.
@@ -341,6 +347,8 @@ type SessionSummary struct {
 	TopApps             []AppPower `json:"top_apps,omitempty"`
 	TestRuns            []TestRun  `json:"test_runs,omitempty"`
 	Warnings            []string   `json:"warnings,omitempty"`
+
+	maxTempPresence measurementPresence
 }
 
 // ParityDifference is one field comparison between Go and the legacy collector.

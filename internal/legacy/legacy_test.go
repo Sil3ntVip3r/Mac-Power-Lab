@@ -90,6 +90,20 @@ func TestReadLatestParityCSVRowRequiresFiniteComparisonFields(t *testing.T) {
 	validHeader := "timestamp,battery_percent,net_battery_watts,battery_voltage_v,battery_amperage_a,battery_temp_c,adapter_reported_watts,cpu_power_w,gpu_power_w,pm_status"
 	validRow := "2026-07-24T12:34:56,80,-48.2,24.1,-2,34.5,0,20,10,ok"
 
+	t.Run("explicit Celsius zero", func(t *testing.T) {
+		path := writeLegacyCSV(t, validHeader+"\n"+strings.Replace(validRow, "34.5", "0", 1)+"\n")
+		for _, read := range []func(string) (model.PowerSample, error){ReadLatestCSVRow, ReadLatestParityCSVRow} {
+			sample, err := read(path)
+			if err != nil || !sample.Battery.HasTemperatureC() || sample.Battery.TemperatureC != 0 {
+				t.Fatalf("missing measured zero: %+v %v", sample.Battery, err)
+			}
+		}
+		for _, value := range []string{"", "unknown", "NaN", "Inf"} {
+			if decodeCSVRow([]string{"battery_temp_c"}, []string{value}).Battery.HasTemperatureC() {
+				t.Errorf("accepted %q", value)
+			}
+		}
+	})
 	t.Run("valid active schema", func(t *testing.T) {
 		sample, err := ReadLatestParityCSVRow(writeLegacyCSV(t, validHeader+"\n"+validRow+"\n"))
 		if err != nil {

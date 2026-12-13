@@ -100,12 +100,25 @@ final class BatteryPresentationTests: XCTestCase {
             "single_root_cell", "single_root_cell_with_invalid", "single_root_cell_with_nonfinite",
             "single_bank_cell", "single_bank_cell_with_invalid", "single_bank_cell_with_nonfinite",
             "available_zero", "bank_equal_cells", "root_unequal_cells", "bank_unequal_cells",
+            "physical_zero", "virtual_zero", "positive", "negative",
             "missing", "invalid_cells", "bank_invalid_cells",
         ]
         XCTAssertTrue(requiredCellCases.isSubset(of: Set(fixtures.map(\.name))),
                       "Go fixtures must include the cell-delta availability regression cases")
         for fixture in fixtures {
             let battery = fixture.sample.battery
+            let expectedC = ["physical_zero": "0.0 °C", "negative": "-1.0 °C", "positive": "27.0 °C"]
+            XCTAssertEqual(MPLFormat.celsius(battery.temperatureC), expectedC[fixture.name] ?? "n/a", fixture.name)
+            XCTAssertEqual(MPLFormat.celsius(battery.virtualTemperatureC), fixture.name == "virtual_zero" ? "0.0 °C" : "n/a")
+            XCTAssertEqual(MPLFormat.temperatureTrend(fixture.sample.thermal.batteryTrendCPerMin),
+                           fixture.name == "physical_zero" ? "0.00 °C/min" : "n/a")
+            if fixture.name == "physical_zero" {
+                XCTAssertEqual(battery.temperatureRaw, 2731.5)
+                XCTAssertEqual(MPLFormat.fahrenheit(battery.temperatureF), "32.0 °F")
+            } else if expectedC[fixture.name] == nil {
+                XCTAssertNil(battery.temperatureF)
+                XCTAssertNil(battery.temperatureRaw)
+            }
             XCTAssertEqual(battery.currentA, fixture.currentAvailable ? 0 : nil, fixture.name)
             XCTAssertEqual(battery.netW, fixture.netAvailable ? 0 : nil, fixture.name)
             XCTAssertEqual(battery.cellVoltageDeltaMV, fixture.deltaAvailable ? fixture.expectedDeltaMV : nil, fixture.name)

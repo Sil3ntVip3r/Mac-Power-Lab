@@ -27,6 +27,32 @@ JSONL readback, while absent or null
 historical values remain unavailable. Unmarked zero values constructed by older
 Go callers retain their previous omission behavior.
 
+## Battery temperature
+
+The optional v1 numbers `temperature_c`, `temperature_f`, `temperature_raw`,
+`virtual_temperature_c`, `battery_trend_c_per_min` and `max_battery_temp_c`
+preserve explicit numeric zero. Missing and null fields in historical records
+are unavailable. Decode independent records into fresh Go values. On a reused
+receiver, omission retains existing evidence and explicit null clears it.
+Unmarked finite nonzero Go values remain supported. Unmarked zeros are omitted.
+
+Only the root AppleSmartBattery `Temperature` reading in deci-Kelvin supplies
+physical Celsius and derived Fahrenheit. A finite selected raw number can be
+shown even if its schema or range prevents conversion. Raw zero does not mean
+zero Celsius. Root `VirtualTemperature` uses centi-Celsius independently.
+Missing physical temperature still fails the required parity check.
+
+A trend needs two available points separated in time within five minutes.
+Missing readings add no point and produce no battery trend or state. The
+existing estimator uses composition times, so a fresh cached reading can
+contribute more than once and a later reading can bridge a gap in that window.
+A stale live view retains its last fresh timestamp and warning. Resetting history
+on gaps or requiring distinct sensor timestamps would change the estimator
+and needs a separate decision.
+
+Reports take the maximum of available physical Celsius readings. Without any,
+the maximum is omitted. Comparisons require both maxima to compute a delta.
+
 ## Timestamped cumulative reports
 
 Each report request captures flushed JSONL byte boundaries and generates an immutable artifact under:

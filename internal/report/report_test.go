@@ -1522,3 +1522,56 @@ func writeJSONLFixtures(t *testing.T, path string, values ...any) {
 		t.Fatal(err)
 	}
 }
+
+func TestMaximumBatteryTemperature(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		readings []string
+		want     string
+	}{
+		{"missing", []string{`{}`, `{"temperature_c":null}`, `{"virtual_temperature_c":30}`}, "n/a"},
+		{"negative", []string{`{"temperature_c":-5}`, `{"temperature_c":-2}`}, "-2.00 °C"},
+		{"mixed", []string{`{}`, `{"temperature_c":-3}`, `{}`}, "-3.00 °C"},
+		{"zero", []string{`{"temperature_c":-2}`, `{"temperature_c":0}`, `{}`}, "0.00 °C"},
+		{"positive", []string{`{"temperature_c":30}`, `{}`, `{"temperature_c":20}`}, "30.00 °C"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			start := time.Unix(1700000000, 0)
+			writeLegacySummaryFixture(t, base, "old", "", "", start, 10, start)
+			dir := writeLegacySummaryFixture(t, base, "new", version.SessionSchema, version.SummarySchema, start.Add(time.Hour), 20, start.Add(time.Hour))
+			var samples []any
+			for i, battery := range tc.readings {
+				samples = append(samples, map[string]any{"timestamp": start.Add(time.Hour + time.Duration(i)*time.Second), "battery": json.RawMessage(battery)})
+			}
+			writeJSONLFixtures(t, filepath.Join(dir, "samples.jsonl"), samples...)
+			if _, err := Generate(dir); err != nil {
+				t.Fatal(err)
+			}
+			artifact, err := Latest(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := maxTemperature(artifact.Summary, " °C"); got != tc.want {
+				t.Fatalf("readback=%s want %s", got, tc.want)
+			}
+			comparison, err := CompareLatest(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for path, want := range map[string]string{
+				artifact.MarkdownPath: "Max battery temperature: " + tc.want,
+				artifact.HTMLPath:     `Max battery temp<div class="value">` + tc.want + "</div>",
+				comparison:            "| Max temperature C | n/a | " + strings.TrimSuffix(tc.want, " °C") + " | n/a |",
+			} {
+				data, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(string(data), want) {
+					t.Errorf("%s missing %q", path, want)
+				}
+			}
+		})
+	}
+}

@@ -116,7 +116,7 @@ func ReadLatestParityCSVRow(path string) (model.PowerSample, error) {
 		return model.PowerSample{}, err
 	}
 
-	return model.PowerSample{
+	sample := model.PowerSample{
 		Schema:    version.PowerSampleSchema,
 		Timestamp: ts,
 		Battery: model.BatterySample{
@@ -131,7 +131,9 @@ func ReadLatestParityCSVRow(path string) (model.PowerSample, error) {
 		Components:      model.ComponentSample{CPUWatts: cpuWatts, GPUWatts: gpuWatts},
 		PrimaryLoadW:    permissiveNumber(m, "primary_total_load_w", "whole_mac_watts_estimate"),
 		CollectorStatus: legacyCollectorStatus(m),
-	}, nil
+	}
+	sample.Battery.SetTemperatureAvailability(true, false, false, false)
+	return sample, nil
 }
 
 func readLatestCSVRecord(path string, strict bool) ([]string, []string, error) {
@@ -303,7 +305,8 @@ func validateLegacyCSVShape(data []byte, limits legacyCSVShapeLimits) error {
 func decodeCSVRow(headers, row []string) model.PowerSample {
 	m := recordMap(headers, row)
 	ts, _ := parseLegacyTimestamp(m["timestamp"])
-	return model.PowerSample{
+	temp, err := strconv.ParseFloat(m["battery_temp_c"], 64)
+	sample := model.PowerSample{
 		Schema:    version.PowerSampleSchema,
 		Timestamp: ts,
 		Battery: model.BatterySample{
@@ -312,13 +315,15 @@ func decodeCSVRow(headers, row []string) model.PowerSample {
 			VoltageV:     permissiveNumber(m, "battery_voltage_v"),
 			CurrentA:     permissiveNumber(m, "battery_amperage_a", "battery_current_a"),
 			NetWatts:     permissiveNumber(m, "net_battery_watts"),
-			TemperatureC: permissiveNumber(m, "battery_temp_c"),
+			TemperatureC: temp,
 		},
 		Adapter:         model.AdapterSample{RatedWatts: permissiveNumber(m, "adapter_reported_watts")},
 		Components:      model.ComponentSample{CPUWatts: permissiveNumber(m, "cpu_power_w"), GPUWatts: permissiveNumber(m, "gpu_power_w")},
 		PrimaryLoadW:    permissiveNumber(m, "primary_total_load_w", "whole_mac_watts_estimate"),
 		CollectorStatus: legacyCollectorStatus(m),
 	}
+	sample.Battery.SetTemperatureAvailability(err == nil && !math.IsNaN(temp) && !math.IsInf(temp, 0), false, false, false)
+	return sample
 }
 
 func recordMap(headers, row []string) map[string]string {

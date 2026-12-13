@@ -873,9 +873,12 @@ func (m *Manager) compose(
 	m.seq++
 	sequence := m.seq
 
-	thermal := pm.Thermal
-	trend, state := m.updateThermal(now, battery.TemperatureC)
-	thermal.BatteryTrendCPerMin = trend
+	// Only macOS pressure comes from powermetrics. Compose the battery signal afresh.
+	thermal := model.ThermalSample{MacOSPressure: pm.Thermal.MacOSPressure}
+	trend, state := m.updateThermal(now, battery)
+	if state != "" {
+		thermal.SetBatteryTrendCPerMin(trend)
+	}
 	thermal.BatteryState = state
 	switch {
 	case thermal.MacOSPressure != "" && state != "":
@@ -934,11 +937,11 @@ func (m *Manager) compose(
 	return sample
 }
 
-func (m *Manager) updateThermal(now time.Time, temp float64) (float64, string) {
-	if temp <= 0 {
+func (m *Manager) updateThermal(now time.Time, battery model.BatterySample) (float64, string) {
+	if !battery.HasTemperatureC() {
 		return 0, ""
 	}
-	m.tempHistory = append(m.tempHistory, tempPoint{t: now, v: temp})
+	m.tempHistory = append(m.tempHistory, tempPoint{t: now, v: battery.TemperatureC})
 	cutoff := now.Add(-5 * time.Minute)
 	first := 0
 	for first < len(m.tempHistory) && m.tempHistory[first].t.Before(cutoff) {
@@ -948,15 +951,15 @@ func (m *Manager) updateThermal(now time.Time, temp float64) (float64, string) {
 		copy(m.tempHistory, m.tempHistory[first:])
 		m.tempHistory = m.tempHistory[:len(m.tempHistory)-first]
 	}
-	trend := 0.0
-	if len(m.tempHistory) >= 2 {
-		a := m.tempHistory[0]
-		b := m.tempHistory[len(m.tempHistory)-1]
-		minutes := b.t.Sub(a.t).Minutes()
-		if minutes > 0 {
-			trend = (b.v - a.v) / minutes
-		}
+	if len(m.tempHistory) < 2 {
+		return 0, ""
 	}
+	a, b := m.tempHistory[0], m.tempHistory[len(m.tempHistory)-1]
+	minutes := b.t.Sub(a.t).Minutes()
+	if minutes <= 0 {
+		return 0, ""
+	}
+	trend := (b.v - a.v) / minutes
 	state := "stable"
 	if trend > 0.15 {
 		state = "rising"
@@ -1391,7 +1394,7 @@ func warningsFor(
 	appAttributionEnabled bool,
 ) []string {
 	var warnings []string
-	if b.TemperatureC >= 42 {
+	if b.HasTemperatureC() && b.TemperatureC >= 42 {
 		warnings = append(warnings, fmt.Sprintf("battery temperature high: %.1f C", b.TemperatureC))
 	}
 	if b.CellVoltageDeltaMV >= 35 {

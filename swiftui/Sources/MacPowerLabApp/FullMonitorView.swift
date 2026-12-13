@@ -131,7 +131,7 @@ struct FullMonitorView: View {
                         MonitorStatGrid(items: [
                             MonitorStat(title: "macOS pressure", value: MPLFormat.text(sample.thermal.macosPressure)),
                             MonitorStat(title: "Battery thermal state", value: MPLFormat.text(sample.thermal.batteryState)),
-                            MonitorStat(title: "Battery trend", value: "\(MPLFormat.number(sample.thermal.batteryTrendCPerMin, digits: 2)) °C/min"),
+                            MonitorStat(title: "Battery trend", value: MPLFormat.temperatureTrend(sample.thermal.batteryTrendCPerMin)),
                             MonitorStat(title: "Summary", value: MPLFormat.text(sample.thermal.summary)),
                             MonitorStat(title: "Source", value: MPLFormat.text(sample.thermal.source)),
                         ])

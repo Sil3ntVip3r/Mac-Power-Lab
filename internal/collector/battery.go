@@ -251,8 +251,13 @@ func parseBatteryDataDetailed(
 	battery.NetWatts = battery.VoltageV * battery.CurrentA
 	availability.NetWatts = availability.VoltageV && availability.CurrentA
 	temperature := firstSourcedBatteryValue(root, banks, "Temperature", "BatteryTemperature")
-	if temperature.present {
-		battery.TemperatureRaw = asFloat(temperature.value)
+	raw, rawAvailable := number(temperature.value)
+	if rawAvailable {
+		battery.TemperatureRaw = raw
+	}
+	if !temperature.present {
+		warnings = append(warnings, unavailableUnitDiagnostic(appleSmartBatterySource, "Temperature", "property missing"))
+	} else {
 		var available bool
 		var diagnostic string
 		battery.TemperatureC, available, diagnostic = decodeTemperature(
@@ -269,9 +274,10 @@ func parseBatteryDataDetailed(
 		}
 	}
 	virtualTemperature := firstSourcedBatteryValue(root, banks, "VirtualTemperature")
+	var virtualAvailable bool
 	if virtualTemperature.present {
 		var diagnostic string
-		battery.VirtualTemperatureC, _, diagnostic = decodeTemperature(
+		battery.VirtualTemperatureC, virtualAvailable, diagnostic = decodeTemperature(
 			virtualTemperature.source,
 			virtualTemperature.key,
 			virtualTemperature.value,
@@ -280,6 +286,7 @@ func parseBatteryDataDetailed(
 			warnings = append(warnings, diagnostic)
 		}
 	}
+	battery.SetTemperatureAvailability(availability.TemperatureC, availability.TemperatureC, rawAvailable, virtualAvailable)
 	battery.CycleCount = asInt(first(root, "CycleCount"))
 	battery.CurrentCapacityMAh = asFloat(first(root, "AppleRawCurrentCapacity", "CurrentCapacity"))
 	battery.FullChargeCapacityMAh = asFloat(first(root, "AppleRawMaxCapacity", "MaxCapacity"))

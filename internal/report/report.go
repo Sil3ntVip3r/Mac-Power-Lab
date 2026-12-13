@@ -142,8 +142,8 @@ func aggregateSnapshot(snapshot store.SessionSnapshot) (model.SessionSummary, er
 		if sample.Battery.NetWatts > summary.PeakChargeW {
 			summary.PeakChargeW = sample.Battery.NetWatts
 		}
-		if sample.Battery.TemperatureC > summary.MaxBatteryTempC {
-			summary.MaxBatteryTempC = sample.Battery.TemperatureC
+		if sample.Battery.HasTemperatureC() && (!summary.HasMaxBatteryTempC() || sample.Battery.TemperatureC > summary.MaxBatteryTempC) {
+			summary.SetMaxBatteryTempC(sample.Battery.TemperatureC)
 		}
 		for _, warning := range sample.Warnings {
 			if err := addReportWarning(warningSet, warning); err != nil {
@@ -1169,6 +1169,13 @@ func testRunNewer(candidate, current model.TestRun) bool {
 	return candidate.ActualSeconds > current.ActualSeconds
 }
 
+func maxTemperature(summary model.SessionSummary, unit string) string {
+	if !summary.HasMaxBatteryTempC() {
+		return "n/a"
+	}
+	return fmt.Sprintf("%.2f%s", summary.MaxBatteryTempC, unit)
+}
+
 func writeMarkdown(path string, document reportDocument) error {
 	summary := document.SessionSummary
 	var builder strings.Builder
@@ -1181,7 +1188,7 @@ func writeMarkdown(path string, document reportDocument) error {
 			"- Peak primary load: %.2f W\n- Time-weighted average primary load: %.2f W\n"+
 			"- Peak battery draw: %.2f W\n- Time-weighted average battery draw: %.2f W\n"+
 			"- Peak charge: %.2f W\n- Energy discharged: %.2f Wh\n"+
-			"- Energy charged: %.2f Wh\n- Max battery temperature: %.2f °C\n\n"+
+			"- Energy charged: %.2f Wh\n- Max battery temperature: %s\n\n"+
 			"## Top applications\n\n| App | Dynamic W | Energy Wh | Impact | Confidence |\n"+
 			"|---|---:|---:|---:|---|\n",
 		document.GeneratedAt.Format(time.RFC3339),
@@ -1199,7 +1206,7 @@ func writeMarkdown(path string, document reportDocument) error {
 		summary.PeakChargeW,
 		summary.EnergyDischargedWh,
 		summary.EnergyChargedWh,
-		summary.MaxBatteryTempC,
+		maxTemperature(summary, " °C"),
 	)
 	for _, app := range summary.TopApps {
 		fmt.Fprintf(
@@ -1281,12 +1288,13 @@ func markdownCell(value string) string {
 }
 
 var htmlTemplate = template.Must(template.New("report").Funcs(template.FuncMap{
-	"f":            func(value float64) string { return fmt.Sprintf("%.2f", value) },
-	"mins":         func(value float64) string { return fmt.Sprintf("%.1f", value/60) },
-	"date":         func(value time.Time) string { return value.Format(time.RFC3339) },
-	"backendNice":  benchmarkBackendNice,
-	"workloadNice": benchmarkWorkloadNice,
-}).Parse(`<!doctype html><html><head><meta charset="utf-8"><title>MacPowerLab Report</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0b1016;color:#e6edf3;margin:0}main,header{max-width:1200px;margin:auto;padding:24px}header{background:#111b26}h2{color:#65e5ff;border-bottom:1px solid #263443;padding-bottom:8px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}.card{background:#111820;border:1px solid #253545;border-radius:12px;padding:15px}.value{font-size:24px;font-weight:700}table{width:100%;border-collapse:collapse;background:#111820}th,td{padding:9px;border-bottom:1px solid #263443;text-align:left}</style></head><body><header><h1>MacPowerLab v{{.Session.Version}}</h1><p>Session {{.Session.ID}} · {{.Session.OSVersion}} {{.Session.OSBuild}}</p><p>Generated {{date .GeneratedAt}} · Data through {{date .DataThrough}}</p></header><main><h2>Summary</h2><div class="grid"><div class="card">Peak load<div class="value">{{f .PeakPrimaryLoadW}} W</div></div><div class="card">Average load<div class="value">{{f .AveragePrimaryLoadW}} W</div></div><div class="card">Peak battery draw<div class="value">{{f .PeakBatteryDrawW}} W</div></div><div class="card">Discharged<div class="value">{{f .EnergyDischargedWh}} Wh</div></div><div class="card">Max battery temp<div class="value">{{f .MaxBatteryTempC}} °C</div></div><div class="card">Duration<div class="value">{{mins .DurationSeconds}} min</div></div></div><h2>Top applications</h2><table><tr><th>App</th><th>Dynamic W</th><th>Energy Wh</th><th>Impact</th><th>Confidence</th></tr>{{range .TopApps}}<tr><td>{{.Name}}</td><td>{{f .EstimatedDynamicW}}</td><td>{{f .EstimatedEnergyWh}}</td><td>{{f .EnergyImpact}}</td><td>{{.Confidence}}</td></tr>{{end}}</table><h2>Benchmark runs</h2><table><tr><th>Name</th><th>Status</th><th>Requested</th><th>Actual</th><th>Backend nice</th><th>Workload nice</th></tr>{{range .TestRuns}}<tr><td>{{.Name}}</td><td>{{.Status}}</td><td>{{f .RequestedSeconds}}s</td><td>{{f .ActualSeconds}}s</td><td>{{backendNice .}}</td><td>{{workloadNice .}}</td></tr>{{end}}</table></main></body></html>`))
+	"f":              func(value float64) string { return fmt.Sprintf("%.2f", value) },
+	"mins":           func(value float64) string { return fmt.Sprintf("%.1f", value/60) },
+	"date":           func(value time.Time) string { return value.Format(time.RFC3339) },
+	"maxTemperature": maxTemperature,
+	"backendNice":    benchmarkBackendNice,
+	"workloadNice":   benchmarkWorkloadNice,
+}).Parse(`<!doctype html><html><head><meta charset="utf-8"><title>MacPowerLab Report</title><style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0b1016;color:#e6edf3;margin:0}main,header{max-width:1200px;margin:auto;padding:24px}header{background:#111b26}h2{color:#65e5ff;border-bottom:1px solid #263443;padding-bottom:8px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}.card{background:#111820;border:1px solid #253545;border-radius:12px;padding:15px}.value{font-size:24px;font-weight:700}table{width:100%;border-collapse:collapse;background:#111820}th,td{padding:9px;border-bottom:1px solid #263443;text-align:left}</style></head><body><header><h1>MacPowerLab v{{.Session.Version}}</h1><p>Session {{.Session.ID}} · {{.Session.OSVersion}} {{.Session.OSBuild}}</p><p>Generated {{date .GeneratedAt}} · Data through {{date .DataThrough}}</p></header><main><h2>Summary</h2><div class="grid"><div class="card">Peak load<div class="value">{{f .PeakPrimaryLoadW}} W</div></div><div class="card">Average load<div class="value">{{f .AveragePrimaryLoadW}} W</div></div><div class="card">Peak battery draw<div class="value">{{f .PeakBatteryDrawW}} W</div></div><div class="card">Discharged<div class="value">{{f .EnergyDischargedWh}} Wh</div></div><div class="card">Max battery temp<div class="value">{{maxTemperature .SessionSummary " °C"}}</div></div><div class="card">Duration<div class="value">{{mins .DurationSeconds}} min</div></div></div><h2>Top applications</h2><table><tr><th>App</th><th>Dynamic W</th><th>Energy Wh</th><th>Impact</th><th>Confidence</th></tr>{{range .TopApps}}<tr><td>{{.Name}}</td><td>{{f .EstimatedDynamicW}}</td><td>{{f .EstimatedEnergyWh}}</td><td>{{f .EnergyImpact}}</td><td>{{.Confidence}}</td></tr>{{end}}</table><h2>Benchmark runs</h2><table><tr><th>Name</th><th>Status</th><th>Requested</th><th>Actual</th><th>Backend nice</th><th>Workload nice</th></tr>{{range .TestRuns}}<tr><td>{{.Name}}</td><td>{{.Status}}</td><td>{{f .RequestedSeconds}}s</td><td>{{f .ActualSeconds}}s</td><td>{{backendNice .}}</td><td>{{workloadNice .}}</td></tr>{{end}}</table></main></body></html>`))
 
 func writeHTML(path string, document reportDocument) error {
 	var buffer bytes.Buffer
@@ -1390,6 +1398,10 @@ func CompareLatest(base string) (string, error) {
 	}
 	previous := items[1].summary
 	latest := items[0].summary
+	delta := "n/a"
+	if previous.HasMaxBatteryTempC() && latest.HasMaxBatteryTempC() {
+		delta = fmt.Sprintf("%+.2f", latest.MaxBatteryTempC-previous.MaxBatteryTempC)
+	}
 	output := filepath.Join(base, "comparison_"+time.Now().Format("20060102_150405")+".md")
 	content := fmt.Sprintf(
 		"# MacPowerLab Comparison\n\n| Metric | Previous | Latest | Delta |\n|---|---:|---:|---:|\n"+
@@ -1397,12 +1409,12 @@ func CompareLatest(base string) (string, error) {
 			"| Average load W | %.2f | %.2f | %+.2f |\n"+
 			"| Peak battery draw W | %.2f | %.2f | %+.2f |\n"+
 			"| Energy discharged Wh | %.2f | %.2f | %+.2f |\n"+
-			"| Max temperature C | %.2f | %.2f | %+.2f |\n",
+			"| Max temperature C | %s | %s | %s |\n",
 		previous.PeakPrimaryLoadW, latest.PeakPrimaryLoadW, latest.PeakPrimaryLoadW-previous.PeakPrimaryLoadW,
 		previous.AveragePrimaryLoadW, latest.AveragePrimaryLoadW, latest.AveragePrimaryLoadW-previous.AveragePrimaryLoadW,
 		previous.PeakBatteryDrawW, latest.PeakBatteryDrawW, latest.PeakBatteryDrawW-previous.PeakBatteryDrawW,
 		previous.EnergyDischargedWh, latest.EnergyDischargedWh, latest.EnergyDischargedWh-previous.EnergyDischargedWh,
-		previous.MaxBatteryTempC, latest.MaxBatteryTempC, latest.MaxBatteryTempC-previous.MaxBatteryTempC,
+		maxTemperature(previous, ""), maxTemperature(latest, ""), delta,
 	)
 	return output, atomicWrite(output, []byte(content), 0o600)
 }

@@ -89,7 +89,14 @@ func (r *Renderer) render(s *model.PowerSample, p model.BenchmarkProgress) {
 	fmt.Fprintf(r.out, "Power source       %-18s  state %-12s  battery %6.1f%%\n", s.Battery.PowerSource, s.Battery.State, s.Battery.Percent)
 	fmt.Fprintf(r.out, "Primary load       %8.2f W  via %s\n", s.PrimaryLoadW, s.PrimaryLoadSource)
 	fmt.Fprintf(r.out, "Battery flow       %8.2f W  %.3f V / %.3f A\n", s.Battery.NetWatts, s.Battery.VoltageV, s.Battery.CurrentA)
-	fmt.Fprintf(r.out, "Battery temp       %8.2f °C  trend %+5.2f °C/min  cells Δ %.0f mV\n", s.Battery.TemperatureC, s.Thermal.BatteryTrendCPerMin, s.Battery.CellVoltageDeltaMV)
+	temp, trend := "n/a", "n/a"
+	if s.Battery.HasTemperatureC() {
+		temp = fmt.Sprintf("%.2f °C", s.Battery.TemperatureC)
+	}
+	if s.Thermal.HasBatteryTrend() {
+		trend = fmt.Sprintf("%+.2f °C/min", s.Thermal.BatteryTrendCPerMin)
+	}
+	fmt.Fprintf(r.out, "Battery temp       %11s  trend %12s  cells Δ %.0f mV\n", temp, trend, s.Battery.CellVoltageDeltaMV)
 	fmt.Fprintf(r.out, "Adapter            %8.0f W  est output %7.2f W  load %5.1f%%  headroom %6.2f W\n", s.Adapter.RatedWatts, s.Adapter.OutputEstimateW, s.Adapter.LoadPercent, s.Adapter.HeadroomW)
 	fmt.Fprintf(r.out, "Estimate source    %s\n\n", empty(s.Adapter.OutputEstimateSource, "n/a"))
 	fmt.Fprintf(r.out, "%s\n", r.c("1;96", "SOC / THERMAL"))
