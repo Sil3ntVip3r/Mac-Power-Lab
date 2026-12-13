@@ -72,6 +72,13 @@ func (c *errGateContext) Err() error {
 	return c.Context.Err()
 }
 
+// Retry and one-shot lifecycle tests must never start live samplers.
+func disableLifecycleSamplers(m *Manager) {
+	m.buildSession = fastTestSessionBuilder
+	m.startPowermetrics = func(context.Context, time.Duration) (<-chan PowermetricsSnapshot, <-chan error) { return nil, nil }
+	m.startBattery = func(context.Context, time.Duration) (<-chan BatterySnapshot, <-chan error) { return nil, nil }
+}
+
 func TestStartFailureDoesNotPoisonManagerLifecycle(t *testing.T) {
 	base := t.TempDir()
 	file := filepath.Join(base, "not-a-directory")
@@ -86,6 +93,7 @@ func TestStartFailureDoesNotPoisonManagerLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	disableLifecycleSamplers(manager)
 	if err := manager.Start(context.Background(), nil); err == nil {
 		t.Fatal("expected first start to fail")
 	}
@@ -276,6 +284,7 @@ func TestManagerCannotRestartAfterCompletedRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	disableLifecycleSamplers(manager)
 	ctx, cancel := context.WithCancel(context.Background())
 	if err := manager.Start(ctx, nil); err != nil {
 		t.Fatal(err)

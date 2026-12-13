@@ -55,6 +55,38 @@ The effective `macpowerlab.runtime_settings.v1` document is embedded in every ne
 
 The server serializes monitor, benchmark, and settings transitions. It rejects settings changes during an active benchmark. A settings change while monitoring flushes and closes the old session, starts a new monitor with the requested configuration, atomically persists the settings, and publishes the new monitor. A failed start or persistence attempt makes a best-effort rollback to the previous configuration in another fresh session; samples from different effective configurations are never appended to one session.
 
+## Benchmark cancellation and session ownership
+
+A benchmark holds the controller mutex, the advisory lock and, for API runs,
+the engine reservation through workload cleanup and the terminal phase write
+attempt. After ten seconds of waiting for canceled phase cleanup, progress
+remains running and displays a warning. Stop callers can time out while this
+ownership continues. New runs and runtime settings changes remain blocked.
+
+```text
+CLI signal or API root cancellation
+  -> reject new work and cancel the workload
+  -> wait for the worker, including owned child waits and log finalization
+  -> flush the phase boundary and attempt the terminal test_run write
+  -> finish controller teardown and release the run
+  -> cancel the monitor and drain its producers
+  -> close the session store and publish the monitor result
+```
+
+The CLI forwards signals to monitor startup, then owns monitor cancellation
+until Run returns. Each API monitor has a root cancellation callback that
+waits for the reserved run. Explicit monitor stop and settings replacement
+unregister that callback and cancel their own monitor. A stop deadline limits
+the caller's wait for the worker. It cannot force a blocked worker to finish.
+An unresolved worker can keep the session open indefinitely.
+
+Worker completion covers the direct children and cleanup routines the backend
+owns. It cannot establish that every descendant exited or that GPU operations
+finished. A natural exit before the phase deadline remains valid during slow
+log finalization. Live-only sessions retain benchmark records. Recording and
+store close errors are reported separately from ordinary cancellation. A write
+attempt alone does not guarantee persistence through I/O failure or process death.
+
 ## Benchmark priority evidence
 
 Benchmark phases record an additive priority observation while workload processes are alive. Each final `test_run` stores the requested and observed backend nice value plus the PID, label, and observed nice value of every workload process. Reports surface this evidence so benchmark neutrality can be verified without manually catching short-lived processes with `ps`.

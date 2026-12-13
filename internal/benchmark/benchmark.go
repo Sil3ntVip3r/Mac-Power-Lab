@@ -66,6 +66,7 @@ type controllerDependencies struct {
 	acquireLock    func(string) (func(), error)
 	runWorkload    func(context.Context, string, Phase, Options, priorityReporter) error
 	startSleepLock func(context.Context) (func(), error)
+	cleanupTimeout time.Duration
 	phaseGrace     func(time.Duration) time.Duration
 	now            func() time.Time
 }
@@ -123,6 +124,9 @@ func New(manager Monitor) *Controller {
 }
 
 func newController(manager Monitor, deps controllerDependencies) *Controller {
+	if deps.cleanupTimeout <= 0 {
+		deps.cleanupTimeout = workloadCleanupTimeout
+	}
 	if deps.phaseGrace == nil {
 		deps.phaseGrace = phaseCompletionGrace
 	}
@@ -206,6 +210,9 @@ func (c *Controller) Run(ctx context.Context, plan Plan, opts Options) (runErr e
 			return fmt.Errorf("validate phase %d (%s): %w", index+1, phase.Name, err)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !c.runMu.TryLock() {
 		return errors.New("benchmark controller already running")
 	}
@@ -274,6 +281,9 @@ func (c *Controller) Run(ctx context.Context, plan Plan, opts Options) (runErr e
 	defer releaseSleepLock()
 
 	for index, originalPhase := range plan.Phases {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := c.manager.FlushPending(); err != nil {
 			return fmt.Errorf("flush samples before benchmark phase %d: %w", index+1, err)
 		}
@@ -288,6 +298,9 @@ func (c *Controller) Run(ctx context.Context, plan Plan, opts Options) (runErr e
 		commands, commandErr := workloadCommands(phase, opts)
 		if commandErr != nil {
 			return commandErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		started := c.deps.now()
 		testRun := model.TestRun{
@@ -374,6 +387,9 @@ func (c *Controller) runPhase(
 	phase Phase,
 	opts Options,
 ) (*model.BenchmarkPriorityObservation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	phaseCtx, cancel := context.WithTimeout(ctx, phase.Duration+c.deps.phaseGrace(phase.Duration))
 	defer cancel()
 	started := c.deps.now()
@@ -439,6 +455,17 @@ func (c *Controller) runPhase(
 			}
 		}
 	}
+	finish := func(err error) (*model.BenchmarkPriorityObservation, error) {
+		drainPriority()
+		if ctx.Err() != nil {
+			err = errors.Join(ctx.Err(), err)
+			if cause := context.Cause(ctx); !errors.Is(err, cause) {
+				err = errors.Join(err, cause)
+			}
+		}
+		return clonePriorityPointer(observed), err
+	}
+
 	for {
 		select {
 		case value := <-priorityUpdates:
@@ -446,28 +473,25 @@ func (c *Controller) runPhase(
 			observed = &copyValue
 			updateProgress(time.Now())
 		case err := <-done:
-			drainPriority()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				err = errors.Join(ctxErr, err)
-			}
-			return clonePriorityPointer(observed), err
+			return finish(err)
 		case <-phaseCtx.Done():
-			// Wait for workload cleanup. runCommands records whether the phase
-			// context ended before all child Wait calls completed. This accepts
-			// natural exits that beat the deadline while preserving deadline-driven
-			// graceful exits and explicit parent cancellation.
+			// Only the worker can establish completion of its Wait, group
+			// cancellation and log cleanup. A slow finalizer may follow a
+			// natural exit, so the phase deadline alone cannot classify it.
+			timer := time.NewTimer(c.deps.cleanupTimeout)
+			defer timer.Stop()
 			select {
 			case err := <-done:
-				drainPriority()
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					err = errors.Join(ctxErr, err)
+				return finish(err)
+			case <-timer.C:
+				p := c.Progress()
+				p.Error = "workload cleanup exceeded waiting deadline; still waiting"
+				c.set(p)
+				err := <-done
+				if err != nil || ctx.Err() != nil {
+					err = errors.Join(err, errors.New("workload cleanup exceeded waiting deadline"))
 				}
-				return clonePriorityPointer(observed), err
-			case <-time.After(workloadCleanupTimeout):
-				return clonePriorityPointer(observed), fmt.Errorf(
-					"workload cleanup timed out: %w",
-					phaseCtx.Err(),
-				)
+				return finish(err)
 			}
 		case now := <-ticker.C:
 			updateProgress(now)

@@ -5,6 +5,8 @@ All notable changes to Mac Power Lab are documented here. Detailed historical no
 ## [Unreleased]
 
 ### Fixed
+- Kept benchmark ownership through delayed workload cleanup. Stop callers can time out while progress continues to show the pending cleanup.
+- Kept the session open for terminal benchmark recording during orderly CLI and API shutdown, including live-only sessions. Recording failures now remain visible alongside cancellation.
 - Preserved measured zero battery temperatures and trends across JSONL, terminal and SwiftUI display. Reports now include negative maxima and show unavailable temperatures and comparison deltas as `n/a`. Missing physical temperature produces a source warning.
 - Preserved measured zero battery current, net watts, and equal-cell voltage delta through JSON persistence and SwiftUI display without treating missing historical or unavailable fields as zero. Battery Flow now distinguishes positive, negative, zero, and unavailable finite net flow independently of the charging flag.
 - Made legacy `--once --log FILE` synchronously collect requested `powermetrics` data and write exactly one CSV sample without changing bare `--once` or creating debug sidecars.

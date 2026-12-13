@@ -478,15 +478,20 @@ func runBenchmark(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := m.Start(ctx, map[string]string{"command": "benchmark", "plan": kind}); err != nil {
+	monitorCtx, stopMonitor, err := startBenchmarkMonitor(ctx, func(parent context.Context) error {
+		return m.Start(parent, map[string]string{"command": "benchmark", "plan": kind})
+	})
+	if err != nil {
 		return err
 	}
+	defer stopMonitor()
 	controller := benchmark.New(m)
 	options := benchmarkCLIOptions(fs, cfg, projectRoot(), *memoryMB, *profile)
 
 	tuiDone := make(chan error, 1)
-	go func() { tuiDone <- tui.Run(ctx, m, controller, !cfg.NoColor) }()
+	go func() { tuiDone <- tui.Run(monitorCtx, m, controller, !cfg.NoColor) }()
 	runErr := controller.Run(ctx, plan, options)
+	stopMonitor()
 	cancel()
 
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -517,6 +522,23 @@ func runBenchmark(args []string) error {
 		}
 	}
 	return runErr
+}
+
+// Forward signals during startup. Once Start succeeds, the CLI owns
+// monitor cancellation until Run has attempted its terminal write.
+func startBenchmarkMonitor(root context.Context, start func(context.Context) error) (context.Context, context.CancelFunc, error) {
+	if err := root.Err(); err != nil {
+		return nil, nil, err
+	}
+	monitor, cancel := context.WithCancel(context.WithoutCancel(root))
+	stop := context.AfterFunc(root, cancel)
+	err := start(monitor)
+	stop()
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return monitor, cancel, nil
 }
 
 func powerRequirementLabel(source string) string {

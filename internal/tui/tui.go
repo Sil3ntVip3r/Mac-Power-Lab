@@ -128,6 +128,9 @@ func (r *Renderer) render(s *model.PowerSample, p model.BenchmarkProgress) {
 		fmt.Fprintln(r.out, "No task/coalition activity available yet.")
 	}
 	if p.Running {
+		if p.Error != "" {
+			fmt.Fprintln(r.out, p.Error)
+		}
 		fmt.Fprintln(r.out)
 		fmt.Fprintf(r.out, "%s\n", r.c("1;95", "BENCHMARK"))
 		fmt.Fprintf(r.out, "%s (%d/%d)  [%s] %5.1f%%  elapsed %s  remaining %s\n", p.Phase, p.PhaseIndex, p.PhaseCount, bar(p.Percent, 30), p.Percent, duration(p.Elapsed), duration(p.Remaining))

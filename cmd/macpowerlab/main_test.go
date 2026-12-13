@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/config"
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/model"
@@ -370,5 +371,41 @@ func TestRunParseRejectsOversizedInputsBeforeParsing(t *testing.T) {
 				t.Fatalf("error=%v want bounded-input rejection", err)
 			}
 		})
+	}
+}
+
+func TestLifecycleCLISignal(t *testing.T) {
+	root, signal := context.WithCancel(context.Background())
+	defer signal()
+	monitor, stop, err := startBenchmarkMonitor(root, func(context.Context) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	signal()
+	if monitor.Err() != nil {
+		t.Fatal("signal closed monitor before terminal write")
+	}
+	stop()
+	if monitor.Err() == nil {
+		t.Fatal("monitor escaped CLI owner")
+	}
+}
+
+func TestLifecycleCLISignalDuringStart(t *testing.T) {
+	root, signal := context.WithCancel(context.Background())
+	defer signal()
+	_, _, err := startBenchmarkMonitor(root, func(ctx context.Context) error {
+		signal()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+			t.Fatal("startup ignored signal")
+			return nil
+		}
+	})
+	if err != context.Canceled {
+		t.Fatalf("startup: %v", err)
 	}
 }

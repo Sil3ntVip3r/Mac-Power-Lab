@@ -813,3 +813,118 @@ func TestFinalizeWorkloadResultDistinguishesDeadlineOrder(t *testing.T) {
 		t.Fatalf("deadline or child failure was lost: %v", err)
 	}
 }
+
+func TestLifecycleCleanupOwnership(t *testing.T) {
+	m := &fakeMonitor{sample: &model.PowerSample{}, dir: filepath.Join(t.TempDir(), "session")}
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	cleanupErr := errors.New("log sync failed")
+	deps := testControllerDependencies(func(ctx context.Context, _ string, p Phase, _ Options) error {
+		if p.Name != "first" {
+			t.Error("started second phase")
+			return nil
+		}
+		close(entered)
+		<-ctx.Done()
+		<-release
+		return cleanupErr
+	})
+	deps.cleanupTimeout = time.Millisecond
+	releases := 0
+	deps.acquireLock = func(path string) (func(), error) {
+		unlock, err := acquireLock(path)
+		if err != nil {
+			return nil, err
+		}
+		return func() { releases++; unlock() }, nil
+	}
+	c := newController(m, deps)
+	plan := Plan{Name: "test", Phases: []Phase{{Name: "first", Kind: "idle", Duration: time.Minute}, {Name: "second", Kind: "idle", Duration: time.Minute}}}
+	cause := errors.New("service shutdown")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx, plan, Options{}) }()
+	<-entered
+	cancel(cause)
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("Run released ownership before worker returned: %v", err)
+		case p := <-c.Updates():
+			if !p.Running {
+				t.Fatalf("premature terminal progress: %+v", p)
+			}
+			if strings.Contains(p.Error, "cleanup") {
+				goto pending
+			}
+		case <-timer.C:
+			t.Fatal("missing pending cleanup diagnostic")
+		}
+	}
+pending:
+	if err := c.Run(context.Background(), plan, Options{}); err == nil || !strings.Contains(err.Error(), "controller already running") {
+		t.Fatalf("concurrent Run: %v", err)
+	}
+	otherDeps := testControllerDependencies(func(context.Context, string, Phase, Options) error { return nil })
+	otherDeps.acquireLock = acquireLock
+	other := newController(m, otherDeps)
+	if err := other.Run(context.Background(), plan, Options{}); err == nil || !strings.Contains(err.Error(), "benchmark lock") {
+		t.Fatalf("second controller: %v", err)
+	}
+	unblock()
+	if err := <-done; !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || !errors.Is(err, cleanupErr) || !strings.Contains(err.Error(), "cleanup") {
+		t.Fatalf("lost cause: %v", err)
+	}
+	if releases != 1 {
+		t.Fatalf("lock releases: %d", releases)
+	}
+	if len(m.runs) != 2 || m.runs[1].Status != "stopped" || !strings.Contains(m.runs[1].Error, "cleanup") {
+		t.Fatalf("records: %+v", m.runs)
+	}
+	if err := other.Run(context.Background(), plan, Options{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type phaseBoundaryMonitor struct {
+	*fakeMonitor
+	cancel  context.CancelFunc
+	failure error
+}
+
+func (m *phaseBoundaryMonitor) WriteTestRun(v model.TestRun) error {
+	if v.Status != "running" {
+		m.cancel()
+		if m.failure != nil {
+			return m.failure
+		}
+	}
+	return m.fakeMonitor.WriteTestRun(v)
+}
+
+func TestLifecyclePhaseBoundaryCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := &phaseBoundaryMonitor{fakeMonitor: &fakeMonitor{sample: &model.PowerSample{}, dir: t.TempDir()}, cancel: cancel}
+	c := newController(m, testControllerDependencies(func(context.Context, string, Phase, Options) error { return nil }))
+	plan := Plan{Name: "test", Phases: []Phase{{Name: "first", Kind: "idle", Duration: time.Second}, {Name: "next", Kind: "idle", Duration: time.Second}}}
+	if err := c.Run(ctx, plan, Options{}); !errors.Is(err, context.Canceled) || len(m.runs) != 2 {
+		t.Fatalf("phase crossed cancellation: %v %+v", err, m.runs)
+	}
+}
+
+func TestLifecycleRecordingFailureAfterSuccessfulWorker(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	failure := errors.New("terminal write failed")
+	m := &phaseBoundaryMonitor{fakeMonitor: &fakeMonitor{sample: &model.PowerSample{}, dir: t.TempDir()}, cancel: cancel, failure: failure}
+	c := newController(m, testControllerDependencies(func(context.Context, string, Phase, Options) error { cancel(); return nil }))
+	plan := Plan{Name: "test", Phases: []Phase{{Name: "first", Kind: "idle", Duration: time.Second}}}
+	if err := c.Run(ctx, plan, Options{}); !errors.Is(err, context.Canceled) || !errors.Is(err, failure) || len(m.runs) != 1 {
+		t.Fatalf("lost terminal failure: %v %+v", err, m.runs)
+	}
+}

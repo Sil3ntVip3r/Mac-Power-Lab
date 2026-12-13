@@ -102,7 +102,7 @@ type Engine struct {
 	cfg  config.Config
 	deps engineDependencies
 
-	lifecycle sync.Mutex
+	lifecycle chan struct{}
 	reportMu  sync.Mutex
 	mu        sync.RWMutex
 	rootCtx   context.Context
@@ -112,6 +112,7 @@ type Engine struct {
 	monitorCancel   context.CancelFunc
 	monitorStopping bool
 	run             *benchmarkRun
+	shutdownRunErr  error
 	nextRunID       uint64
 	lastSession     string
 	errors          []string
@@ -122,15 +123,15 @@ func NewEngine(cfg config.Config) *Engine {
 }
 
 func newEngine(cfg config.Config, deps engineDependencies) *Engine {
-	return &Engine{cfg: cfg, deps: deps, rootCtx: context.Background()}
+	return &Engine{lifecycle: make(chan struct{}, 1), cfg: cfg, deps: deps, rootCtx: context.Background()}
 }
 
 func (e *Engine) bindContext(ctx context.Context) {
 	if ctx == nil {
 		return
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
+	e.lifecycle <- struct{}{}
+	defer func() { <-e.lifecycle }()
 	e.mu.RLock()
 	running := e.manager != nil
 	e.mu.RUnlock()
@@ -143,8 +144,8 @@ func (e *Engine) StartMonitor(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("start-monitor context must not be nil")
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
+	e.lifecycle <- struct{}{}
+	defer func() { <-e.lifecycle }()
 	return e.startMonitorLocked(ctx)
 }
 
@@ -227,7 +228,20 @@ func (e *Engine) startMonitorComponentsLocked(
 		return nil, nil, nil, fmt.Errorf("start-monitor operation is done: %w", err)
 	}
 
-	monitorCtx, monitorCancel := context.WithCancel(root)
+	// Root cancellation reaches the workload directly. Serialize the run
+	// snapshot with admission (including its root.Err check). This monitor
+	// owns its store through the last write, even if Close times out.
+	monitorCtx, cancelMonitor := context.WithCancel(context.WithoutCancel(root))
+	stopRoot := context.AfterFunc(root, func() {
+		e.mu.RLock()
+		run := e.run
+		e.mu.RUnlock()
+		if run != nil {
+			<-run.done
+		}
+		cancelMonitor()
+	})
+	monitorCancel := func() { stopRoot(); cancelMonitor() }
 	if err := manager.Start(monitorCtx, metadata); err != nil {
 		monitorCancel()
 		return nil, nil, nil, fmt.Errorf("start monitor: %w", err)
@@ -286,17 +300,46 @@ func (e *Engine) publishStoppingMonitor(
 	e.mu.Unlock()
 }
 
+// Reject immediately even if another stop holds the lifecycle gate.
+// Callers recheck after acquiring it to cover simultaneous admission.
+func (e *Engine) benchmarkReserved() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.run != nil
+}
+
+// A second stop must honor its own deadline even while another caller
+// holds the lifecycle gate waiting for the same worker.
+func (e *Engine) lockStop(ctx context.Context) error {
+	select {
+	case e.lifecycle <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case e.lifecycle <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for lifecycle transition: %w", ctx.Err())
+	}
+}
+
 func (e *Engine) StopMonitor(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("stop-monitor context must not be nil")
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
+	if err := e.lockStop(ctx); err != nil {
+		return err
+	}
+	defer func() { <-e.lifecycle }()
 
 	if err := e.stopBenchmarkLocked(ctx); err != nil {
 		return err
 	}
-	return e.stopMonitorOnlyLocked(ctx)
+	e.mu.RLock()
+	runErr := e.shutdownRunErr
+	e.mu.RUnlock()
+	return errors.Join(runErr, e.stopMonitorOnlyLocked(ctx))
 }
 
 func (e *Engine) stopMonitorOnlyLocked(ctx context.Context) error {
@@ -307,8 +350,12 @@ func (e *Engine) stopMonitorOnlyLocked(ctx context.Context) error {
 	if manager == nil {
 		return nil
 	}
-	if err := manager.FlushPending(); err != nil {
-		return fmt.Errorf("flush pending monitor sample: %w", err)
+	// On root shutdown the manager may already be closing. Its final
+	// store Close flushes the pending sample inside the waitable Stop.
+	if e.rootCtx.Err() == nil {
+		if err := manager.FlushPending(); err != nil {
+			return fmt.Errorf("flush pending monitor sample: %w", err)
+		}
 	}
 	if cancel != nil {
 		cancel()
@@ -327,6 +374,7 @@ func (e *Engine) stopMonitorOnlyLocked(ctx context.Context) error {
 		e.bench = nil
 		e.monitorCancel = nil
 		e.monitorStopping = false
+		e.shutdownRunErr = nil
 	}
 	e.mu.Unlock()
 	return stopErr
@@ -372,8 +420,11 @@ func (e *Engine) ApplyRuntimeSettings(
 	if err := config.ValidateRuntimeSettings(settings); err != nil {
 		return false, err
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
+	if e.benchmarkReserved() {
+		return false, ErrBenchmarkRunning
+	}
+	e.lifecycle <- struct{}{}
+	defer func() { <-e.lifecycle }()
 
 	e.mu.RLock()
 	oldCfg := e.cfg
@@ -520,9 +571,15 @@ func (e *Engine) startPlan(ctx context.Context, plan benchmark.Plan) error {
 	if ctx == nil {
 		return errors.New("start-benchmark context must not be nil")
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
+	if e.benchmarkReserved() {
+		return errors.New("benchmark already running")
+	}
+	e.lifecycle <- struct{}{}
+	defer func() { <-e.lifecycle }()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := e.startMonitorLocked(ctx); err != nil {
 		return err
 	}
@@ -545,6 +602,7 @@ func (e *Engine) startPlan(ctx context.Context, plan benchmark.Plan) error {
 	e.nextRunID++
 	run := &benchmarkRun{id: e.nextRunID, cancel: cancel, done: make(chan struct{})}
 	e.run = run
+	e.shutdownRunErr = nil
 	e.mu.Unlock()
 
 	go func() {
@@ -558,28 +616,51 @@ func (e *Engine) startPlan(ctx context.Context, plan benchmark.Plan) error {
 				ProcessNice: cfg.Runtime.ProcessNice,
 			},
 		)
-		close(run.done)
 		e.mu.Lock()
 		if e.run == run {
 			e.run = nil
+			if err != nil && !onlyCancellation(err) {
+				e.appendErrorLocked(err.Error())
+				if benchmarkCtx.Err() != nil {
+					e.shutdownRunErr = err
+				}
+			}
 		}
-		if err != nil &&
-			!errors.Is(err, context.Canceled) &&
-			!errors.Is(err, context.DeadlineExceeded) {
-			e.appendErrorLocked(err.Error())
-		}
+		cancel()
+		close(run.done)
 		e.mu.Unlock()
 	}()
 	return nil
+}
+
+// A joined recording or cleanup failure must survive cancellation.
+// Operation wrappers (including recording timeouts) carry diagnostics.
+func onlyCancellation(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, part := range joined.Unwrap() {
+			if !onlyCancellation(part) {
+				return false
+			}
+		}
+		return true
+	}
+	return err == context.Canceled || err == context.DeadlineExceeded
 }
 
 func (e *Engine) StopBenchmark(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("stop-benchmark context must not be nil")
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
-	return e.stopBenchmarkLocked(ctx)
+	if err := e.lockStop(ctx); err != nil {
+		return err
+	}
+	defer func() { <-e.lifecycle }()
+	if err := e.stopBenchmarkLocked(ctx); err != nil {
+		return err
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.shutdownRunErr
 }
 
 func (e *Engine) stopBenchmarkLocked(ctx context.Context) error {
@@ -590,40 +671,22 @@ func (e *Engine) stopBenchmarkLocked(ctx context.Context) error {
 		return nil
 	}
 	run.cancel()
-	// Prefer a completed run even when the caller supplies an already-expired
-	// context. Selecting directly between two ready channels would otherwise
-	// report a nondeterministic timeout after cleanup had already finished.
+	// Prefer a completed run even when the caller deadline also fired.
 	select {
 	case <-run.done:
-		e.mu.Lock()
-		if e.run == run {
-			e.run = nil
-		}
-		e.mu.Unlock()
-		return nil
-	default:
-	}
-	select {
-	case <-run.done:
-		e.mu.Lock()
-		if e.run == run {
-			e.run = nil
-		}
-		e.mu.Unlock()
-		return nil
 	case <-ctx.Done():
 		select {
 		case <-run.done:
-			e.mu.Lock()
-			if e.run == run {
-				e.run = nil
-			}
-			e.mu.Unlock()
-			return nil
 		default:
+			return fmt.Errorf("stop benchmark (cleanup or recording pending): %w", ctx.Err())
 		}
-		return fmt.Errorf("stop benchmark: %w", ctx.Err())
 	}
+	e.mu.Lock()
+	if e.run == run {
+		e.run = nil
+	}
+	e.mu.Unlock()
+	return nil
 }
 
 // Close stops the benchmark before stopping the monitor.

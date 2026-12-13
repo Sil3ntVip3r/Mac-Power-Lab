@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1043,6 +1045,161 @@ func TestApplyRuntimeSettingsRejectsRunningBenchmarkWithoutSideEffects(t *testin
 		t.Fatalf("monitor stopped during rejected update: %d", stopped)
 	}
 	if err := engine.StopMonitor(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type recordingMonitor struct {
+	*fakeEngineMonitor
+	ctx context.Context
+}
+
+func (m *recordingMonitor) Start(ctx context.Context, _ map[string]string) error {
+	m.ctx = ctx
+	return nil
+}
+
+type recordingRunner struct {
+	m                          *recordingMonitor
+	started, canceled, release chan struct{}
+	failure                    error
+}
+
+func (r *recordingRunner) Progress() model.BenchmarkProgress {
+	return model.BenchmarkProgress{Running: true}
+}
+func (r *recordingRunner) Run(ctx context.Context, _ benchmark.Plan, _ benchmark.Options) error {
+	close(r.started)
+	<-ctx.Done()
+	close(r.canceled)
+	<-r.release
+	if r.failure != nil {
+		return errors.Join(ctx.Err(), fmt.Errorf("record benchmark phase result: %w", r.failure))
+	}
+	return errors.Join(ctx.Err(), r.m.sessionStore.WriteTestRun(model.TestRun{ID: "phase", Status: "stopped", StartedAt: time.Now()}))
+}
+
+func TestLifecycleRootRecording(t *testing.T) {
+	for _, failure := range []error{nil, errors.New("disk full"), context.DeadlineExceeded} {
+		t.Run(fmt.Sprint(failure), func(t *testing.T) { testRootRecording(t, failure) })
+	}
+}
+
+func testRootRecording(t *testing.T, failure error) {
+	st, err := store.NewSessionWithOptions(t.TempDir(), model.Session{ID: "live", StartedAt: time.Now()}, store.SessionOptions{SampleLogging: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := &recordingMonitor{fakeEngineMonitor: &fakeEngineMonitor{sessionStore: st, dir: st.Dir}}
+	r := &recordingRunner{failure: failure, m: m, started: make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(r.release) })
+	defer release()
+	e := newEngine(config.Default(), testEngineDependencies(func() (monitor, error) { return m, nil }, r))
+	root, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e.bindContext(root)
+	if err := e.StartBenchmark(context.Background(), "cpu", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	<-r.started
+	e.mu.RLock()
+	run := e.run
+	e.mu.RUnlock()
+	if failure != nil {
+		expired := expiredContext(t)
+		if err := e.StopBenchmark(expired); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stop benchmark: %v", err)
+		}
+		if err := e.StopMonitor(expired); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stop monitor: %v", err)
+		}
+		if !e.benchmarkReserved() || !e.Status().MonitorRunning || !e.Status().Benchmark.Running {
+			t.Fatal("lost pending ownership")
+		}
+		if _, err := e.ApplyRuntimeSettings(context.Background(), e.RuntimeSettings()); !errors.Is(err, ErrBenchmarkRunning) {
+			t.Fatalf("settings: %v", err)
+		}
+		if err := e.StartBenchmark(context.Background(), "quick", 0); err == nil {
+			t.Fatal("overlapping run")
+		}
+	}
+	cancel()
+	select {
+	case <-r.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("root did not cancel workload")
+	}
+	if failure != nil {
+		if err := e.Close(expiredContext(t)); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("premature Close: %v", err)
+		}
+	}
+	if m.ctx.Err() != nil {
+		t.Error("monitor canceled before recording")
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release()
+	<-run.done
+	select {
+	case <-m.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("root did not release monitor")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if e.benchmarkReserved() {
+		t.Fatal("completed run still published")
+	}
+	if err := e.StartBenchmark(context.Background(), "quick", 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("root admitted new run: %v", err)
+	}
+	if failure != nil {
+		if err := e.Close(context.Background()); !errors.Is(err, failure) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("lost recording failure: %v", err)
+		}
+		status := e.Status()
+		if status.MonitorRunning || !strings.Contains(strings.Join(status.Errors, " "), "record benchmark phase result") {
+			t.Fatalf("shutdown status: %+v", status)
+		}
+		return
+	}
+	data, err := os.ReadFile(filepath.Join(st.Dir, "test_runs.jsonl"))
+	if err != nil || !strings.Contains(string(data), `"status":"stopped"`) {
+		t.Fatalf("terminal record missing: %s %v", data, err)
+	}
+	if err := e.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func expiredContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestLifecycleConcurrentStopDeadlines(t *testing.T) {
+	e := newEngine(config.Default(), testEngineDependencies(nil, nil))
+	canceled := make(chan struct{})
+	run := &benchmarkRun{cancel: sync.OnceFunc(func() { close(canceled) }), done: make(chan struct{})}
+	e.run = run
+	result := make(chan error, 1)
+	go func() { result <- e.StopMonitor(context.Background()) }()
+	<-canceled
+	for _, stop := range []func(context.Context) error{e.StopMonitor, e.StopBenchmark} {
+		if err := stop(expiredContext(t)); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued stop: %v", err)
+		}
+	}
+	if !e.benchmarkReserved() {
+		t.Fatal("queued stop cleared active run")
+	}
+	close(run.done)
+	if err := <-result; err != nil {
 		t.Fatal(err)
 	}
 }
