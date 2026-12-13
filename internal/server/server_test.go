@@ -26,9 +26,38 @@ func TestLoopbackTokenAPI(t *testing.T) {
 	cfg.DataDir = t.TempDir()
 	tokenFile := filepath.Join(cfg.DataDir, "token")
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- Serve(ctx, "127.0.0.1:0", tokenFile, NewEngine(cfg), false) }()
+	client := &http.Client{Transport: &http.Transport{}, Timeout: 5 * time.Second}
+	defer func() {
+		// Unused parallel dials can leave the server waiting for a first header.
+		client.CloseIdleConnections()
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("server did not stop")
+		}
+	}()
+
+	drainAndClose := func(resp *http.Response) {
+		t.Helper()
+		_, err := io.Copy(io.Discard, resp.Body)
+		if err := errors.Join(err, resp.Body.Close()); err != nil {
+			t.Error(err)
+		}
+	}
+	decode := func(resp *http.Response, dst any) {
+		t.Helper()
+		defer drainAndClose(resp)
+		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	addressFile := tokenFile + ".address"
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -46,35 +75,31 @@ func TestLoopbackTokenAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	base := "http://" + strings.TrimSpace(string(addressBytes))
-	resp, err := http.Get(base + "/health")
+	resp, err := client.Get(base + "/health")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
+	drainAndClose(resp)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("health=%d", resp.StatusCode)
 	}
 	req, _ := http.NewRequest(http.MethodGet, base+"/status", nil)
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp)
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("unauthorized=%d", resp.StatusCode)
 	}
 	req, _ = http.NewRequest(http.MethodGet, base+"/status", nil)
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(tokenBytes)))
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var status model.Status
-	if err := json.NewDecoder(resp.Body).Decode(&status); err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
+	decode(resp, &status)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("authorized=%d", resp.StatusCode)
 	}
@@ -86,30 +111,24 @@ func TestLoopbackTokenAPI(t *testing.T) {
 
 	req, _ = http.NewRequest(http.MethodGet, base+"/settings", nil)
 	req.Header.Set("Authorization", authHeader)
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var runtimeSettings model.RuntimeSettings
-	if err := json.NewDecoder(resp.Body).Decode(&runtimeSettings); err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
+	decode(resp, &runtimeSettings)
 	if resp.StatusCode != http.StatusOK || runtimeSettings.Profile != config.ProfileDefault {
 		t.Fatalf("settings status=%d value=%+v", resp.StatusCode, runtimeSettings)
 	}
 
 	req, _ = http.NewRequest(http.MethodGet, base+"/settings/profiles", nil)
 	req.Header.Set("Authorization", authHeader)
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var profiles []config.ProfileDefinition
-	if err := json.NewDecoder(resp.Body).Decode(&profiles); err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
+	decode(resp, &profiles)
 	if resp.StatusCode != http.StatusOK || len(profiles) != 6 {
 		t.Fatalf("profiles status=%d entries=%d", resp.StatusCode, len(profiles))
 	}
@@ -118,11 +137,11 @@ func TestLoopbackTokenAPI(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPut, base+"/settings", invalidSettings)
 	req.Header.Set("Authorization", authHeader)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid settings status=%d", resp.StatusCode)
 	}
@@ -138,11 +157,11 @@ func TestLoopbackTokenAPI(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPut, base+"/settings", bytes.NewReader(settingsPayload))
 	req.Header.Set("Authorization", authHeader)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("valid settings status=%d", resp.StatusCode)
 	}
@@ -153,15 +172,12 @@ func TestLoopbackTokenAPI(t *testing.T) {
 
 	req, _ = http.NewRequest(http.MethodGet, base+"/benchmarks", nil)
 	req.Header.Set("Authorization", authHeader)
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var catalog []map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&catalog); err != nil {
-		t.Fatal(err)
-	}
-	_ = resp.Body.Close()
+	decode(resp, &catalog)
 	if resp.StatusCode != http.StatusOK || len(catalog) < 10 {
 		t.Fatalf("benchmark catalog status=%d entries=%d", resp.StatusCode, len(catalog))
 	}
@@ -170,11 +186,11 @@ func TestLoopbackTokenAPI(t *testing.T) {
 	req, _ = http.NewRequest(http.MethodPost, base+"/benchmark/start", bytes.NewReader(payload))
 	req.Header.Set("Authorization", authHeader)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err = http.DefaultClient.Do(req)
+	resp, err = client.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = resp.Body.Close()
+	drainAndClose(resp)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("invalid custom status=%d", resp.StatusCode)
 	}
@@ -189,12 +205,12 @@ func TestLoopbackTokenAPI(t *testing.T) {
 			defer wait.Done()
 			req, _ := http.NewRequest(http.MethodGet, base+"/status", nil)
 			req.Header.Set("Authorization", authHeader)
-			response, requestErr := http.DefaultClient.Do(req)
+			response, requestErr := client.Do(req)
 			if requestErr != nil {
 				requestErrors <- requestErr
 				return
 			}
-			defer response.Body.Close()
+			drainAndClose(response)
 			if response.StatusCode != http.StatusOK {
 				requestErrors <- fmt.Errorf("status endpoint returned %d", response.StatusCode)
 			}
@@ -205,12 +221,12 @@ func TestLoopbackTokenAPI(t *testing.T) {
 			req, _ := http.NewRequest(http.MethodPost, base+"/benchmark/start", body)
 			req.Header.Set("Authorization", authHeader)
 			req.Header.Set("Content-Type", "application/json")
-			response, requestErr := http.DefaultClient.Do(req)
+			response, requestErr := client.Do(req)
 			if requestErr != nil {
 				requestErrors <- requestErr
 				return
 			}
-			defer response.Body.Close()
+			drainAndClose(response)
 			if response.StatusCode != http.StatusBadRequest {
 				requestErrors <- fmt.Errorf("invalid benchmark returned %d", response.StatusCode)
 			}
@@ -220,15 +236,6 @@ func TestLoopbackTokenAPI(t *testing.T) {
 	close(requestErrors)
 	for requestErr := range requestErrors {
 		t.Error(requestErr)
-	}
-	cancel()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("server did not stop")
 	}
 }
 
