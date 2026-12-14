@@ -44,6 +44,15 @@ type BatterySample struct {
 	SystemEffectiveTotalLoadW float64   `json:"system_effective_total_load_w,omitempty"`
 	PowerDistributionInputW   float64   `json:"power_distribution_input_w,omitempty"`
 	CollectedAt               time.Time `json:"collected_at"`
+
+	// Source/JSON presence is private metadata, not a new v1 wire element.
+	currentAPresence            measurementPresence
+	netWattsPresence            measurementPresence
+	cellDeltaPresence           measurementPresence
+	temperatureCPresence        measurementPresence
+	temperatureFPresence        measurementPresence
+	temperatureRawPresence      measurementPresence
+	virtualTemperatureCPresence measurementPresence
 }
 
 // AdapterSample describes the USB-C/charger contract and estimated live output.
@@ -82,6 +91,8 @@ type ThermalSample struct {
 	BatteryTrendCPerMin float64 `json:"battery_trend_c_per_min,omitempty"`
 	Summary             string  `json:"summary,omitempty"`
 	Source              string  `json:"source,omitempty"`
+
+	trendPresence measurementPresence
 }
 
 // ProcessActivity is one task or resource-coalition activity sample.
@@ -148,6 +159,14 @@ type AttributionResult struct {
 	ResidualPoolW     float64    `json:"residual_pool_w,omitempty"`
 	Apps              []AppPower `json:"apps,omitempty"`
 }
+
+const (
+	// BatteryContinuityStatusKey marks the first sample recorded after a known
+	// mandatory-battery freshness gap. Consumers must not integrate the interval
+	// ending at a sample with BatteryContinuityGapBeforeSampleStatus.
+	BatteryContinuityStatusKey             = "apple_smart_battery_continuity"
+	BatteryContinuityGapBeforeSampleStatus = "gap-before-sample"
+)
 
 // PowerSample is the canonical timestamp-aligned monitoring record.
 type PowerSample struct {
@@ -328,6 +347,8 @@ type SessionSummary struct {
 	TopApps             []AppPower `json:"top_apps,omitempty"`
 	TestRuns            []TestRun  `json:"test_runs,omitempty"`
 	Warnings            []string   `json:"warnings,omitempty"`
+
+	maxTempPresence measurementPresence
 }
 
 // ParityDifference is one field comparison between Go and the legacy collector.

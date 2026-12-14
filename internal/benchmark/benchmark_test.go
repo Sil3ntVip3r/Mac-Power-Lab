@@ -1,16 +1,24 @@
 package benchmark
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/execx"
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/model"
+	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/priority"
 )
 
 func TestCatalogPlansAreValid(t *testing.T) {
@@ -36,7 +44,7 @@ func TestCatalogPlansAreValid(t *testing.T) {
 			t.Fatalf("%s has no phases", definition.ID)
 		}
 		for _, phase := range plan.Phases {
-			if err := validatePhase(phase); err != nil {
+			if err := validatePhase(phase, Options{}); err != nil {
 				t.Fatalf("%s: %v", definition.ID, err)
 			}
 		}
@@ -81,7 +89,7 @@ func TestCustomPlanArbitraryComponents(t *testing.T) {
 	if workload.Kind != "combined" || len(workload.Components) != 2 || workload.MemoryMB != 8192 {
 		t.Fatalf("workload=%+v", workload)
 	}
-	if err := validatePhase(workload); err != nil {
+	if err := validatePhase(workload, Options{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -357,6 +365,17 @@ func TestWorkloadCommandsAreRecordedAndRunIDIsUniqueLogNamespace(t *testing.T) {
 	}
 }
 
+func TestWorkloadCommandsPreserveFractionalSeconds(t *testing.T) {
+	phase := Phase{Name: "CPU", Kind: "cpu", Duration: 1500 * time.Millisecond, RunID: "run-1"}
+	commands, err := workloadCommands(phase, Options{BinDir: "/tmp/bin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commands) != 1 || commands[0][1] != "1.5" {
+		t.Fatalf("commands=%v want fractional duration argument 1.5", commands)
+	}
+}
+
 func TestControllerFlushesSamplesAroundEveryPhase(t *testing.T) {
 	monitor := &fakeMonitor{
 		sample:  &model.PowerSample{Battery: model.BatterySample{PowerSource: "Battery Power"}},
@@ -521,11 +540,256 @@ func TestRunCommandsPreservesDeadlineForGracefulExit(t *testing.T) {
 		"run",
 		"phase",
 		[][]string{{os.Args[0], "-test.run=^TestRunCommandsPreservesDeadlineForGracefulExit$"}},
+		time.Second,
 		0,
 		nil,
 	)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("deadline-driven graceful exit was accepted: %v", err)
+	}
+}
+
+func TestRunCommandsRejectsImmediateSuccessfulExit(t *testing.T) {
+	const helperEnvironment = "MACPOWERLAB_EARLY_SUCCESS_HELPER"
+	if os.Getenv(helperEnvironment) == "1" {
+		os.Exit(0)
+	}
+
+	t.Setenv(helperEnvironment, "1")
+	err := runCommands(
+		context.Background(),
+		t.TempDir(),
+		"run",
+		"phase",
+		[][]string{{os.Args[0], "-test.run=^TestRunCommandsRejectsImmediateSuccessfulExit$"}},
+		3*time.Second,
+		0,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "exited successfully") {
+		t.Fatalf("early successful exit was accepted: %v", err)
+	}
+}
+
+func TestRunCommandsMeasuresLifetimeFromSuccessfulStart(t *testing.T) {
+	const helperEnvironment = "MACPOWERLAB_DELAYED_START_RETURN_HELPER"
+	if os.Getenv(helperEnvironment) == "1" {
+		time.Sleep(650 * time.Millisecond)
+		os.Exit(0)
+	}
+
+	t.Setenv(helperEnvironment, "1")
+	start := func(
+		ctx context.Context,
+		_ int,
+		name string,
+		args ...string,
+	) (*exec.Cmd, io.ReadCloser, io.ReadCloser, time.Time, error) {
+		cmd, stdout, stderr, err := execx.Start(ctx, name, args...)
+		if err != nil {
+			return nil, nil, nil, time.Time{}, err
+		}
+		startedAt := time.Now()
+		// Simulate a slow backend-priority restoration after the child starts.
+		time.Sleep(450 * time.Millisecond)
+		return cmd, stdout, stderr, startedAt, nil
+	}
+
+	err := runCommandsWithLifecycle(
+		context.Background(),
+		t.TempDir(),
+		"run",
+		"phase",
+		[][]string{{os.Args[0], "-test.run=^TestRunCommandsMeasuresLifetimeFromSuccessfulStart$"}},
+		650*time.Millisecond,
+		0,
+		nil,
+		start,
+		100*time.Millisecond,
+	)
+	if err != nil {
+		t.Fatalf("full-duration workload was measured after delayed restoration: %v", err)
+	}
+}
+
+func TestRunCommandsCleansStartedProcessAfterLaterValidationFailure(t *testing.T) {
+	const helperEnvironment = "MACPOWERLAB_STARTUP_CLEANUP_HELPER"
+	if os.Getenv(helperEnvironment) == "1" {
+		signals := make(chan os.Signal, 1)
+		signal.Notify(signals)
+		<-signals
+		os.Exit(0)
+	}
+
+	t.Setenv(helperEnvironment, "1")
+	started := time.Now()
+	err := runCommands(
+		context.Background(),
+		t.TempDir(),
+		"run",
+		"phase",
+		[][]string{
+			{os.Args[0], "-test.run=^TestRunCommandsCleansStartedProcessAfterLaterValidationFailure$"},
+			{},
+		},
+		5*time.Second,
+		0,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "workload command 2 is empty") {
+		t.Fatalf("err=%v", err)
+	}
+	if elapsed := time.Since(started); elapsed > 4*time.Second {
+		t.Fatalf("startup cleanup took %s", elapsed)
+	}
+}
+
+func TestWorkloadExitedTooEarlyUsesToleranceAndExitSnapshot(t *testing.T) {
+	exitErr := errors.New("exit status 1")
+	tests := []struct {
+		name            string
+		waitErr         error
+		contextEnded    bool
+		runContextEnded bool
+		elapsed         time.Duration
+		expected        time.Duration
+		want            bool
+	}{
+		{name: "inside early window", elapsed: 749 * time.Millisecond, expected: time.Second, want: true},
+		{name: "tolerance boundary", elapsed: 750 * time.Millisecond, expected: time.Second},
+		{name: "child failed", waitErr: exitErr, elapsed: time.Millisecond, expected: time.Second},
+		{name: "parent ended", contextEnded: true, elapsed: time.Millisecond, expected: time.Second},
+		{name: "sibling cancellation", runContextEnded: true, elapsed: time.Millisecond, expected: time.Second},
+		{name: "short expected duration", elapsed: time.Millisecond, expected: earlyExitTolerance},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := workloadExitedTooEarly(
+				test.waitErr,
+				test.contextEnded,
+				test.runContextEnded,
+				test.elapsed,
+				test.expected,
+			)
+			if got != test.want {
+				t.Fatalf("got=%t want=%t", got, test.want)
+			}
+		})
+	}
+}
+
+func TestCappedLogWriterRetainsPrefixAndContinuesDraining(t *testing.T) {
+	var destination bytes.Buffer
+	writer := newCappedLogWriter(&destination, 8)
+	input := []byte("abcdefghijkl")
+	written, err := writer.Write(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if written != len(input) {
+		t.Fatalf("consumed=%d want=%d", written, len(input))
+	}
+	if written, err := writer.Write([]byte("more")); err != nil || written != 4 {
+		t.Fatalf("overflow write consumed=%d error=%v", written, err)
+	}
+	retained, truncated, writeErr := writer.state()
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if retained != 8 || !truncated || destination.String() != "abcdefgh" {
+		t.Fatalf(
+			"retained=%d truncated=%v destination=%q",
+			retained,
+			truncated,
+			destination.String(),
+		)
+	}
+}
+
+func TestCappedLogWriterDrainsAfterDestinationFailure(t *testing.T) {
+	expected := errors.New("disk full")
+	writer := newCappedLogWriter(errorWriter{err: expected}, 64)
+	input := bytes.Repeat([]byte("x"), 1024)
+	written, err := writer.Write(input)
+	if err != nil || written != len(input) {
+		t.Fatalf("consumed=%d error=%v", written, err)
+	}
+	written, err = writer.Write(input)
+	if err != nil || written != len(input) {
+		t.Fatalf("post-failure consumed=%d error=%v", written, err)
+	}
+	_, _, writeErr := writer.state()
+	if !errors.Is(writeErr, expected) {
+		t.Fatalf("stored error=%v want=%v", writeErr, expected)
+	}
+}
+
+type errorWriter struct{ err error }
+
+func (w errorWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestRunCommandsCapsCombinedOutputAndMarksTruncation(t *testing.T) {
+	const helperEnvironment = "MACPOWERLAB_NOISY_WORKLOAD_HELPER"
+	if os.Getenv(helperEnvironment) == "1" {
+		payload := bytes.Repeat([]byte("x"), 256<<10)
+		_, _ = os.Stdout.Write(payload)
+		_, _ = os.Stderr.Write(payload)
+		os.Exit(0)
+	}
+
+	t.Setenv(helperEnvironment, "1")
+	const limit = int64(64)
+	sessionDir := t.TempDir()
+	err := runCommandsWithLifecycleAndLogLimit(
+		context.Background(),
+		sessionDir,
+		"run",
+		"phase",
+		[][]string{{os.Args[0], "-test.run=^TestRunCommandsCapsCombinedOutputAndMarksTruncation$"}},
+		earlyExitTolerance,
+		0,
+		nil,
+		priority.StartNormalizedAt,
+		100*time.Millisecond,
+		limit,
+	)
+	var limitErr *workloadOutputLimitError
+	if !errors.As(err, &limitErr) {
+		t.Fatalf("error=%v want workloadOutputLimitError", err)
+	}
+	if limitErr.Limit != limit {
+		t.Fatalf("limit=%d want=%d", limitErr.Limit, limit)
+	}
+	path := filepath.Join(sessionDir, "workloads", "run", "phase_1.log")
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	marker := workloadTruncationMarker(limit)
+	if len(data) != int(limit)+len(marker) {
+		t.Fatalf("log bytes=%d want=%d", len(data), int(limit)+len(marker))
+	}
+	if !strings.HasSuffix(string(data), marker) {
+		t.Fatalf("log lacks truncation marker: %q", data)
+	}
+}
+
+func TestRunCommandsRejectsInvalidLogLimit(t *testing.T) {
+	err := runCommandsWithLifecycleAndLogLimit(
+		context.Background(),
+		t.TempDir(),
+		"run",
+		"phase",
+		[][]string{{"/usr/bin/true"}},
+		earlyExitTolerance,
+		0,
+		nil,
+		priority.StartNormalizedAt,
+		100*time.Millisecond,
+		0,
+	)
+	if err == nil || !strings.Contains(err.Error(), "log limit") {
+		t.Fatalf("error=%v", err)
 	}
 }
 
@@ -549,5 +813,242 @@ func TestFinalizeWorkloadResultDistinguishesDeadlineOrder(t *testing.T) {
 	}
 	if err := finalizeWorkloadResult(context.DeadlineExceeded, true, exitErr); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, exitErr) {
 		t.Fatalf("deadline or child failure was lost: %v", err)
+	}
+}
+
+func TestLifecycleCleanupOwnership(t *testing.T) {
+	m := &fakeMonitor{sample: &model.PowerSample{}, dir: filepath.Join(t.TempDir(), "session")}
+	entered, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	cleanupErr := errors.New("log sync failed")
+	deps := testControllerDependencies(func(ctx context.Context, _ string, p Phase, _ Options) error {
+		if p.Name != "first" {
+			t.Error("started second phase")
+			return nil
+		}
+		close(entered)
+		<-ctx.Done()
+		<-release
+		return cleanupErr
+	})
+	deps.cleanupTimeout = time.Millisecond
+	releases := 0
+	deps.acquireLock = func(path string) (func(), error) {
+		unlock, err := acquireLock(path)
+		if err != nil {
+			return nil, err
+		}
+		return func() { releases++; unlock() }, nil
+	}
+	c := newController(m, deps)
+	plan := Plan{Name: "test", Phases: []Phase{{Name: "first", Kind: "idle", Duration: time.Minute}, {Name: "second", Kind: "idle", Duration: time.Minute}}}
+	cause := errors.New("service shutdown")
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	done := make(chan error, 1)
+	go func() { done <- c.Run(ctx, plan, Options{}) }()
+	<-entered
+	cancel(cause)
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case err := <-done:
+			t.Fatalf("Run released ownership before worker returned: %v", err)
+		case p := <-c.Updates():
+			if !p.Running {
+				t.Fatalf("premature terminal progress: %+v", p)
+			}
+			if strings.Contains(p.Error, "cleanup") {
+				goto pending
+			}
+		case <-timer.C:
+			t.Fatal("missing pending cleanup diagnostic")
+		}
+	}
+pending:
+	if err := c.Run(context.Background(), plan, Options{}); err == nil || !strings.Contains(err.Error(), "controller already running") {
+		t.Fatalf("concurrent Run: %v", err)
+	}
+	otherDeps := testControllerDependencies(func(context.Context, string, Phase, Options) error { return nil })
+	otherDeps.acquireLock = acquireLock
+	other := newController(m, otherDeps)
+	if err := other.Run(context.Background(), plan, Options{}); err == nil || !strings.Contains(err.Error(), "benchmark lock") {
+		t.Fatalf("second controller: %v", err)
+	}
+	unblock()
+	if err := <-done; !errors.Is(err, context.Canceled) || !errors.Is(err, cause) || !errors.Is(err, cleanupErr) || !strings.Contains(err.Error(), "cleanup") {
+		t.Fatalf("lost cause: %v", err)
+	}
+	if releases != 1 {
+		t.Fatalf("lock releases: %d", releases)
+	}
+	if len(m.runs) != 2 || m.runs[1].Status != "stopped" || !strings.Contains(m.runs[1].Error, "cleanup") {
+		t.Fatalf("records: %+v", m.runs)
+	}
+	if err := other.Run(context.Background(), plan, Options{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type phaseBoundaryMonitor struct {
+	*fakeMonitor
+	cancel  context.CancelFunc
+	failure error
+}
+
+func (m *phaseBoundaryMonitor) WriteTestRun(v model.TestRun) error {
+	if v.Status != "running" {
+		m.cancel()
+		if m.failure != nil {
+			return m.failure
+		}
+	}
+	return m.fakeMonitor.WriteTestRun(v)
+}
+
+func TestLifecyclePhaseBoundaryCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	m := &phaseBoundaryMonitor{fakeMonitor: &fakeMonitor{sample: &model.PowerSample{}, dir: t.TempDir()}, cancel: cancel}
+	c := newController(m, testControllerDependencies(func(context.Context, string, Phase, Options) error { return nil }))
+	plan := Plan{Name: "test", Phases: []Phase{{Name: "first", Kind: "idle", Duration: time.Second}, {Name: "next", Kind: "idle", Duration: time.Second}}}
+	if err := c.Run(ctx, plan, Options{}); !errors.Is(err, context.Canceled) || len(m.runs) != 2 {
+		t.Fatalf("phase crossed cancellation: %v %+v", err, m.runs)
+	}
+}
+
+func TestLifecycleRecordingFailureAfterSuccessfulWorker(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	failure := errors.New("terminal write failed")
+	m := &phaseBoundaryMonitor{fakeMonitor: &fakeMonitor{sample: &model.PowerSample{}, dir: t.TempDir()}, cancel: cancel, failure: failure}
+	c := newController(m, testControllerDependencies(func(context.Context, string, Phase, Options) error { cancel(); return nil }))
+	plan := Plan{Name: "test", Phases: []Phase{{Name: "first", Kind: "idle", Duration: time.Second}}}
+	if err := c.Run(ctx, plan, Options{}); !errors.Is(err, context.Canceled) || !errors.Is(err, failure) || len(m.runs) != 1 {
+		t.Fatalf("lost terminal failure: %v %+v", err, m.runs)
+	}
+}
+
+func TestAdmissionMemory(t *testing.T) {
+	for _, tc := range []struct {
+		mb    int
+		valid bool
+	}{
+		{-1, false}, {0, true}, {1, false}, {64, false}, {127, false}, {128, true}, {4096, true}, {262144, true}, {262145, false},
+	} {
+		for _, id := range []string{"memory", "mixed", "extreme", "quick", "thermal"} {
+			plan, err := PlanByID(id, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidatePlan(plan, Options{MemoryMB: tc.mb}); (err == nil) != tc.valid {
+				t.Errorf("%s inherited %d: %v", id, tc.mb, err)
+			}
+		}
+		for _, cpu := range []bool{true, false} {
+			_, err := CustomPlan(CustomSpec{Memory: true, CPU: cpu, MemoryMB: tc.mb, WorkloadDuration: time.Second})
+			if (err == nil) != tc.valid {
+				t.Errorf("custom cpu=%t mb=%d: %v", cpu, tc.mb, err)
+			}
+		}
+		p := MemoryPlan(1500 * time.Millisecond).Phases[0]
+		for _, explicit := range []bool{false, true} {
+			opts := Options{MemoryMB: tc.mb}
+			if explicit {
+				p.MemoryMB, opts.MemoryMB = tc.mb, 0
+			}
+			cmds, err := workloadCommands(p, opts)
+			if (err == nil) != tc.valid {
+				t.Errorf("explicit=%t mb=%d: %v", explicit, tc.mb, err)
+			}
+			if tc.valid && err == nil {
+				want := "bin/native/memory_stress 1.5"
+				if tc.mb != 0 {
+					want += " " + strconv.Itoa(tc.mb)
+				}
+				if len(cmds) != 1 || strings.Join(cmds[0], " ") != want {
+					t.Errorf("commands %v want %s", cmds, want)
+				}
+			}
+		}
+	}
+	plan := MemoryPlan(time.Second)
+	plan.Phases[0].MemoryMB = 128
+	opts := Options{MemoryMB: 64}
+	cmds, err := workloadCommands(plan.Phases[0], opts)
+	if err != nil || ValidatePlan(plan, opts) != nil || cmds[0][2] != "128" {
+		t.Fatalf("override: %v %v", cmds, err)
+	}
+	for _, plan := range []Plan{CPUPlan(time.Second), IdlePlan(time.Second), GPUPlan(time.Second, "normal")} {
+		plan.Phases[0].MemoryMB = 64
+		if err := ValidatePlan(plan, Options{MemoryMB: -1}); err != nil {
+			t.Error(err)
+		}
+	}
+	if _, err := CustomPlan(CustomSpec{CPU: true, MemoryMB: 64, WorkloadDuration: time.Second}); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestAdmissionController(t *testing.T) {
+	m := &fakeMonitor{sample: &model.PowerSample{}, dir: t.TempDir()}
+	builds, workloads := 0, 0
+	deps := testControllerDependencies(func(context.Context, string, Phase, Options) error { workloads++; return nil })
+	deps.buildNative = func(context.Context, string, string) error { builds++; return nil }
+	c := newController(m, deps)
+	if err := c.Run(context.Background(), CPUPlan(time.Second), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	before := c.Progress()
+	if before.Status != "complete" {
+		t.Fatal(before)
+	}
+	for _, p := range []Phase{
+		{Kind: "unknown", Duration: time.Second},
+		{Kind: "idle", Duration: time.Second, Components: []string{"cpu"}},
+		{Kind: "combined", Duration: time.Second, Components: []string{"cpu"}},
+		{Kind: "combined", Duration: time.Second, Components: []string{"cpu", "cpu"}},
+		{Kind: "combined", Duration: time.Second, Components: []string{"cpu", "other"}},
+		{Kind: "gpu", Duration: time.Second, Profile: "bad"},
+		{Kind: "gpu", Duration: time.Second},
+		{Kind: "memory", Duration: time.Second},
+		{Kind: "extreme", Duration: time.Second},
+		{Kind: "idle", Duration: 500 * time.Millisecond},
+	} {
+		p.Name = "invalid"
+		plan := CPUPlan(time.Second)
+		plan.Phases = append(plan.Phases, p)
+		if err := c.Run(context.Background(), plan, Options{MemoryMB: 64, GPUProfile: "bad"}); err == nil {
+			t.Errorf("accepted %+v", p)
+		}
+	}
+	if builds != 1 || workloads != 1 || len(m.runs) != 2 || !reflect.DeepEqual(before, c.Progress()) {
+		t.Fatalf("builds=%d workloads=%d records=%d progress=%+v", builds, workloads, len(m.runs), c.Progress())
+	}
+}
+
+func TestAdmissionDurations(t *testing.T) {
+	for _, d := range []time.Duration{-1, 500 * time.Millisecond, 24*time.Hour + 1} {
+		if _, err := PlanByID("cpu", d); err == nil {
+			t.Errorf("accepted %s", d)
+		}
+	}
+	for _, d := range []time.Duration{0, time.Second, 1500 * time.Millisecond, 24 * time.Hour} {
+		plan, err := PlanByID("cpu", d)
+		if d == 0 {
+			d = 5 * time.Minute
+		}
+		if err != nil || plan.Phases[0].Duration != d {
+			t.Fatalf("duration %v: %+v %v", d, plan, err)
+		}
+	}
+	for _, spec := range []CustomSpec{{BaselineDuration: time.Millisecond}, {CooldownDuration: time.Millisecond}} {
+		spec.CPU = true
+		spec.WorkloadDuration = time.Second
+		if _, err := CustomPlan(spec); err == nil {
+			t.Errorf("accepted %+v", spec)
+		}
 	}
 }

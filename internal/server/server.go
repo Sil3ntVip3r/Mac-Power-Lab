@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -32,14 +33,16 @@ import (
 )
 
 const (
-	maxRequestBody  = 1 << 20
-	maxEngineErrors = 100
+	maxRequestBody               = 1 << 20
+	maxEngineErrors              = 100
+	monitorStartupCleanupTimeout = 15 * time.Second
 )
 
 type monitor interface {
 	benchmark.Monitor
 	Start(context.Context, map[string]string) error
 	Stop(context.Context) error
+	Done() <-chan struct{}
 	FlushPending() error
 	Snapshot() (store.SessionSnapshot, error)
 	CadenceDiagnostics() model.CadenceDiagnostics
@@ -76,6 +79,10 @@ func defaultDependencies() engineDependencies {
 // settings-driven monitor restart.
 var ErrBenchmarkRunning = errors.New("cannot apply runtime settings while a benchmark is running")
 
+// ErrMonitorStopping prevents a replacement monitor from overlapping a
+// canceled startup whose bounded cleanup has not completed yet.
+var ErrMonitorStopping = errors.New("previous monitor startup is still stopping")
+
 // ErrHistoricalLoggingDisabled prevents an empty or misleading historical
 // report from being generated for a live-only session.
 var ErrHistoricalLoggingDisabled = errors.New("durable logging is disabled; enable logging before generating a historical report")
@@ -95,18 +102,20 @@ type Engine struct {
 	cfg  config.Config
 	deps engineDependencies
 
-	lifecycle sync.Mutex
+	lifecycle chan struct{}
 	reportMu  sync.Mutex
 	mu        sync.RWMutex
 	rootCtx   context.Context
 
-	manager       monitor
-	bench         benchmarkRunner
-	monitorCancel context.CancelFunc
-	run           *benchmarkRun
-	nextRunID     uint64
-	lastSession   string
-	errors        []string
+	manager         monitor
+	bench           benchmarkRunner
+	monitorCancel   context.CancelFunc
+	monitorStopping bool
+	run             *benchmarkRun
+	shutdownRunErr  error
+	nextRunID       uint64
+	lastSession     string
+	errors          []string
 }
 
 func NewEngine(cfg config.Config) *Engine {
@@ -114,15 +123,15 @@ func NewEngine(cfg config.Config) *Engine {
 }
 
 func newEngine(cfg config.Config, deps engineDependencies) *Engine {
-	return &Engine{cfg: cfg, deps: deps, rootCtx: context.Background()}
+	return &Engine{lifecycle: make(chan struct{}, 1), cfg: cfg, deps: deps, rootCtx: context.Background()}
 }
 
 func (e *Engine) bindContext(ctx context.Context) {
 	if ctx == nil {
 		return
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
+	e.lifecycle <- struct{}{}
+	defer func() { <-e.lifecycle }()
 	e.mu.RLock()
 	running := e.manager != nil
 	e.mu.RUnlock()
@@ -135,17 +144,21 @@ func (e *Engine) StartMonitor(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("start-monitor context must not be nil")
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
+	e.lifecycle <- struct{}{}
+	defer func() { <-e.lifecycle }()
 	return e.startMonitorLocked(ctx)
 }
 
 func (e *Engine) startMonitorLocked(startupCtx context.Context) error {
 	e.mu.RLock()
 	alreadyRunning := e.manager != nil
+	monitorStopping := e.monitorStopping
 	cfg := e.cfg
 	e.mu.RUnlock()
 	if alreadyRunning {
+		if monitorStopping {
+			return ErrMonitorStopping
+		}
 		return nil
 	}
 	manager, controller, monitorCancel, err := e.startMonitorComponentsLocked(
@@ -168,28 +181,15 @@ func (e *Engine) startMonitorComponentsLocked(
 	if startupCtx == nil {
 		return nil, nil, nil, errors.New("start-monitor context must not be nil")
 	}
+	e.mu.RLock()
+	monitorStopping := e.monitorStopping
+	e.mu.RUnlock()
+	if monitorStopping {
+		return nil, nil, nil, ErrMonitorStopping
+	}
 	if err := startupCtx.Err(); err != nil {
 		return nil, nil, nil, fmt.Errorf("start-monitor context is done: %w", err)
 	}
-	if runtime.GOOS == "darwin" {
-		sudoCtx, cancel := context.WithTimeout(startupCtx, 10*time.Second)
-		err := e.deps.ensureSudo(sudoCtx, false)
-		cancel()
-		if err != nil {
-			return nil, nil, nil, err
-		}
-	}
-	priorityCtx, priorityCancel := context.WithTimeout(startupCtx, 15*time.Second)
-	err := e.deps.setPriority(priorityCtx, cfg.Runtime.ProcessNice)
-	priorityCancel()
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("apply process nice %d: %w", cfg.Runtime.ProcessNice, err)
-	}
-	manager, err := e.deps.newMonitor(cfg)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("create monitor: %w", err)
-	}
-
 	root := e.rootCtx
 	if root == nil {
 		root = startupCtx
@@ -197,10 +197,77 @@ func (e *Engine) startMonitorComponentsLocked(
 	if err := root.Err(); err != nil {
 		return nil, nil, nil, fmt.Errorf("engine context is done: %w", err)
 	}
-	monitorCtx, monitorCancel := context.WithCancel(root)
+	startupOperationCtx, cancelStartupOperation := context.WithCancel(startupCtx)
+	stopRootCancellation := context.AfterFunc(root, cancelStartupOperation)
+	defer func() {
+		stopRootCancellation()
+		cancelStartupOperation()
+	}()
+	if runtime.GOOS == "darwin" {
+		sudoCtx, cancel := context.WithTimeout(startupOperationCtx, 10*time.Second)
+		err := e.deps.ensureSudo(sudoCtx, false)
+		cancel()
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	priorityCtx, priorityCancel := context.WithTimeout(startupOperationCtx, 15*time.Second)
+	err := e.deps.setPriority(priorityCtx, cfg.Runtime.ProcessNice)
+	priorityCancel()
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("apply process nice %d: %w", cfg.Runtime.ProcessNice, err)
+	}
+	if err := startupOperationCtx.Err(); err != nil {
+		return nil, nil, nil, fmt.Errorf("start-monitor operation is done: %w", err)
+	}
+	manager, err := e.deps.newMonitor(cfg)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create monitor: %w", err)
+	}
+	if err := startupOperationCtx.Err(); err != nil {
+		return nil, nil, nil, fmt.Errorf("start-monitor operation is done: %w", err)
+	}
+
+	// Root cancellation reaches the workload directly. Serialize the run
+	// snapshot with admission (including its root.Err check). This monitor
+	// owns its store through the last write, even if Close times out.
+	monitorCtx, cancelMonitor := context.WithCancel(context.WithoutCancel(root))
+	stopRoot := context.AfterFunc(root, func() {
+		e.mu.RLock()
+		run := e.run
+		e.mu.RUnlock()
+		if run != nil {
+			<-run.done
+		}
+		cancelMonitor()
+	})
+	monitorCancel := func() { stopRoot(); cancelMonitor() }
 	if err := manager.Start(monitorCtx, metadata); err != nil {
 		monitorCancel()
 		return nil, nil, nil, fmt.Errorf("start monitor: %w", err)
+	}
+	startupErr := startupOperationCtx.Err()
+	if startupErr == nil {
+		startupErr = root.Err()
+	}
+	if startupErr != nil {
+		monitorCancel()
+		cleanupCtx, cleanupCancel := context.WithTimeout(
+			context.Background(),
+			monitorStartupCleanupTimeout,
+		)
+		stopErr := manager.Stop(cleanupCtx)
+		cleanupCancel()
+		if stopErr != nil && !monitorCompleted(manager) {
+			// Retain ownership of an incompletely stopped monitor. It remains
+			// benchmark-ineligible and blocks replacement startup until a later
+			// StopMonitor call completes the same manager.
+			e.publishStoppingMonitor(manager, monitorCancel)
+		}
+		return nil, nil, nil, errors.Join(
+			fmt.Errorf("start-monitor operation is done: %w", startupErr),
+			wrapOptional("stop monitor after canceled startup", stopErr),
+		)
 	}
 	controller := e.deps.newBenchmark(manager)
 	return manager, controller, monitorCancel, nil
@@ -215,21 +282,64 @@ func (e *Engine) publishMonitor(
 	e.manager = manager
 	e.bench = controller
 	e.monitorCancel = monitorCancel
+	e.monitorStopping = false
 	e.lastSession = manager.SessionDir()
 	e.mu.Unlock()
+}
+
+func (e *Engine) publishStoppingMonitor(
+	manager monitor,
+	monitorCancel context.CancelFunc,
+) {
+	e.mu.Lock()
+	e.manager = manager
+	e.bench = nil
+	e.monitorCancel = monitorCancel
+	e.monitorStopping = true
+	e.lastSession = manager.SessionDir()
+	e.mu.Unlock()
+}
+
+// Reject immediately even if another stop holds the lifecycle gate.
+// Callers recheck after acquiring it to cover simultaneous admission.
+func (e *Engine) benchmarkReserved() bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.run != nil
+}
+
+// A second stop must honor its own deadline even while another caller
+// holds the lifecycle gate waiting for the same worker.
+func (e *Engine) lockStop(ctx context.Context) error {
+	select {
+	case e.lifecycle <- struct{}{}:
+		return nil
+	default:
+	}
+	select {
+	case e.lifecycle <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for lifecycle transition: %w", ctx.Err())
+	}
 }
 
 func (e *Engine) StopMonitor(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("stop-monitor context must not be nil")
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
+	if err := e.lockStop(ctx); err != nil {
+		return err
+	}
+	defer func() { <-e.lifecycle }()
 
 	if err := e.stopBenchmarkLocked(ctx); err != nil {
 		return err
 	}
-	return e.stopMonitorOnlyLocked(ctx)
+	e.mu.RLock()
+	runErr := e.shutdownRunErr
+	e.mu.RUnlock()
+	return errors.Join(runErr, e.stopMonitorOnlyLocked(ctx))
 }
 
 func (e *Engine) stopMonitorOnlyLocked(ctx context.Context) error {
@@ -240,16 +350,21 @@ func (e *Engine) stopMonitorOnlyLocked(ctx context.Context) error {
 	if manager == nil {
 		return nil
 	}
-	if err := manager.FlushPending(); err != nil {
-		return fmt.Errorf("flush pending monitor sample: %w", err)
+	// On root shutdown the manager may already be closing. Its final
+	// store Close flushes the pending sample inside the waitable Stop.
+	if e.rootCtx.Err() == nil {
+		if err := manager.FlushPending(); err != nil {
+			return fmt.Errorf("flush pending monitor sample: %w", err)
+		}
 	}
 	if cancel != nil {
 		cancel()
 	}
-	if err := manager.Stop(ctx); err != nil {
+	stopErr := manager.Stop(ctx)
+	if stopErr != nil && !monitorCompleted(manager) {
 		// Keep the manager published when shutdown did not complete. Reporting it
 		// as stopped would allow a second monitor to be launched over a live one.
-		return err
+		return stopErr
 	}
 
 	e.mu.Lock()
@@ -258,9 +373,23 @@ func (e *Engine) stopMonitorOnlyLocked(ctx context.Context) error {
 		e.manager = nil
 		e.bench = nil
 		e.monitorCancel = nil
+		e.monitorStopping = false
+		e.shutdownRunErr = nil
 	}
 	e.mu.Unlock()
-	return nil
+	return stopErr
+}
+
+func monitorCompleted(manager monitor) bool {
+	if manager == nil {
+		return true
+	}
+	select {
+	case <-manager.Done():
+		return true
+	default:
+		return false
+	}
 }
 
 // RuntimeSettings returns the current effective settings, including startup
@@ -291,8 +420,11 @@ func (e *Engine) ApplyRuntimeSettings(
 	if err := config.ValidateRuntimeSettings(settings); err != nil {
 		return false, err
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
+	if e.benchmarkReserved() {
+		return false, ErrBenchmarkRunning
+	}
+	e.lifecycle <- struct{}{}
+	defer func() { <-e.lifecycle }()
 
 	e.mu.RLock()
 	oldCfg := e.cfg
@@ -439,9 +571,27 @@ func (e *Engine) startPlan(ctx context.Context, plan benchmark.Plan) error {
 	if ctx == nil {
 		return errors.New("start-benchmark context must not be nil")
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
+	if e.benchmarkReserved() {
+		return errors.New("benchmark already running")
+	}
+	e.lifecycle <- struct{}{}
+	defer func() { <-e.lifecycle }()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	e.mu.RLock()
+	cfg := e.cfg
+	e.mu.RUnlock()
+	opts := benchmark.Options{
+		NativeDir:   cfg.NativeDir,
+		BinDir:      cfg.NativeBinDir,
+		GPUProfile:  "high",
+		ProcessNice: cfg.Runtime.ProcessNice,
+	}
+	if err := benchmark.ValidatePlan(plan, opts); err != nil {
+		return err
+	}
 	if err := e.startMonitorLocked(ctx); err != nil {
 		return err
 	}
@@ -451,7 +601,6 @@ func (e *Engine) startPlan(ctx context.Context, plan benchmark.Plan) error {
 		return errors.New("benchmark already running")
 	}
 	controller := e.bench
-	cfg := e.cfg
 	root := e.rootCtx
 	if root == nil {
 		root = ctx
@@ -464,41 +613,56 @@ func (e *Engine) startPlan(ctx context.Context, plan benchmark.Plan) error {
 	e.nextRunID++
 	run := &benchmarkRun{id: e.nextRunID, cancel: cancel, done: make(chan struct{})}
 	e.run = run
+	e.shutdownRunErr = nil
 	e.mu.Unlock()
 
 	go func() {
-		err := controller.Run(
-			benchmarkCtx,
-			plan,
-			benchmark.Options{
-				NativeDir:   cfg.NativeDir,
-				BinDir:      cfg.NativeBinDir,
-				GPUProfile:  "high",
-				ProcessNice: cfg.Runtime.ProcessNice,
-			},
-		)
-		close(run.done)
+		err := controller.Run(benchmarkCtx, plan, opts)
 		e.mu.Lock()
 		if e.run == run {
 			e.run = nil
+			if err != nil && !onlyCancellation(err) {
+				e.appendErrorLocked(err.Error())
+				if benchmarkCtx.Err() != nil {
+					e.shutdownRunErr = err
+				}
+			}
 		}
-		if err != nil &&
-			!errors.Is(err, context.Canceled) &&
-			!errors.Is(err, context.DeadlineExceeded) {
-			e.appendErrorLocked(err.Error())
-		}
+		cancel()
+		close(run.done)
 		e.mu.Unlock()
 	}()
 	return nil
+}
+
+// A joined recording or cleanup failure must survive cancellation.
+// Operation wrappers (including recording timeouts) carry diagnostics.
+func onlyCancellation(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, part := range joined.Unwrap() {
+			if !onlyCancellation(part) {
+				return false
+			}
+		}
+		return true
+	}
+	return err == context.Canceled || err == context.DeadlineExceeded
 }
 
 func (e *Engine) StopBenchmark(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("stop-benchmark context must not be nil")
 	}
-	e.lifecycle.Lock()
-	defer e.lifecycle.Unlock()
-	return e.stopBenchmarkLocked(ctx)
+	if err := e.lockStop(ctx); err != nil {
+		return err
+	}
+	defer func() { <-e.lifecycle }()
+	if err := e.stopBenchmarkLocked(ctx); err != nil {
+		return err
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.shutdownRunErr
 }
 
 func (e *Engine) stopBenchmarkLocked(ctx context.Context) error {
@@ -509,17 +673,22 @@ func (e *Engine) stopBenchmarkLocked(ctx context.Context) error {
 		return nil
 	}
 	run.cancel()
+	// Prefer a completed run even when the caller deadline also fired.
 	select {
 	case <-run.done:
-		e.mu.Lock()
-		if e.run == run {
-			e.run = nil
-		}
-		e.mu.Unlock()
-		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("stop benchmark: %w", ctx.Err())
+		select {
+		case <-run.done:
+		default:
+			return fmt.Errorf("stop benchmark (cleanup or recording pending): %w", ctx.Err())
+		}
 	}
+	e.mu.Lock()
+	if e.run == run {
+		e.run = nil
+	}
+	e.mu.Unlock()
+	return nil
 }
 
 // Close stops the benchmark before stopping the monitor.
@@ -669,18 +838,17 @@ type CustomBenchmarkRequest struct {
 	CooldownSeconds     float64 `json:"cooldown_seconds"`
 }
 
+// Check before conversion so tiny positive inputs cannot turn into zero defaults.
+func validOptionalSeconds(seconds, maximum float64) bool {
+	return seconds == 0 || (seconds >= 1 && seconds <= maximum)
+}
+
 func (r CustomBenchmarkRequest) spec() (benchmark.CustomSpec, error) {
-	for name, value := range map[string]float64{
-		"workload_seconds": r.WorkloadSeconds,
-		"baseline_seconds": r.BaselineSeconds,
-		"cooldown_seconds": r.CooldownSeconds,
-	} {
-		if value < 0 || value > 86400 {
-			return benchmark.CustomSpec{}, fmt.Errorf("%s must be between 0 and 86400", name)
-		}
+	if !(r.WorkloadSeconds >= 1 && r.WorkloadSeconds <= 86400) {
+		return benchmark.CustomSpec{}, errors.New("workload_seconds must be between 1 and 86400")
 	}
-	if r.WorkloadSeconds < 1 {
-		return benchmark.CustomSpec{}, errors.New("workload_seconds must be at least 1")
+	if !validOptionalSeconds(r.BaselineSeconds, 3600) || !validOptionalSeconds(r.CooldownSeconds, 3600) {
+		return benchmark.CustomSpec{}, errors.New("baseline_seconds and cooldown_seconds must be zero or between 1 and 3600")
 	}
 	return benchmark.CustomSpec{
 		DisplayName:         r.DisplayName,
@@ -694,6 +862,87 @@ func (r CustomBenchmarkRequest) spec() (benchmark.CustomSpec, error) {
 		BaselineDuration:    time.Duration(r.BaselineSeconds * float64(time.Second)),
 		CooldownDuration:    time.Duration(r.CooldownSeconds * float64(time.Second)),
 	}, nil
+}
+
+// benchmarkSeconds retains access to the JSON token when float64 rounds to zero.
+type benchmarkSeconds float64
+
+func (s *benchmarkSeconds) UnmarshalJSON(token []byte) error {
+	if err := json.Unmarshal(token, (*float64)(s)); err != nil {
+		return err
+	}
+	if *s == 0 {
+		// Only the significand determines whether the number is exactly zero.
+		if i := bytes.IndexAny(token, "eE"); i >= 0 {
+			token = token[:i]
+		}
+		if bytes.ContainsAny(token, "123456789") {
+			return errors.New("nonzero benchmark duration underflows float64")
+		}
+	}
+	return nil
+}
+
+func (engine *Engine) handleBenchmarkStart(w http.ResponseWriter, r *http.Request) {
+	// Shadow only duration fields at the HTTP boundary. Keep the public
+	// request types and strict decoding of all other fields unchanged.
+	var wire struct {
+		Name            string           `json:"name"`
+		DurationSeconds benchmarkSeconds `json:"duration_seconds"`
+		Custom          *struct {
+			CustomBenchmarkRequest
+			WorkloadSeconds benchmarkSeconds `json:"workload_seconds"`
+			BaselineSeconds benchmarkSeconds `json:"baseline_seconds"`
+			CooldownSeconds benchmarkSeconds `json:"cooldown_seconds"`
+		} `json:"custom"`
+	}
+	if err := decodeJSON(w, r, &wire); err != nil {
+		return
+	}
+	request := BenchmarkStartRequest{Name: wire.Name, DurationSeconds: float64(wire.DurationSeconds)}
+	if c := wire.Custom; c != nil {
+		request.Custom = &c.CustomBenchmarkRequest
+		request.Custom.WorkloadSeconds = float64(c.WorkloadSeconds)
+		request.Custom.BaselineSeconds = float64(c.BaselineSeconds)
+		request.Custom.CooldownSeconds = float64(c.CooldownSeconds)
+	}
+	if request.Name == "" {
+		http.Error(w, "benchmark name required", http.StatusBadRequest)
+		return
+	}
+	if !validOptionalSeconds(request.DurationSeconds, 86400) {
+		http.Error(w, "duration_seconds must be zero or between 1 and 86400", http.StatusBadRequest)
+		return
+	}
+
+	var startErr error
+	if request.Name == "custom" {
+		if request.Custom == nil {
+			http.Error(w, "custom benchmark configuration required", http.StatusBadRequest)
+			return
+		}
+		spec, err := request.Custom.spec()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		startErr = engine.StartCustomBenchmark(r.Context(), spec)
+	} else {
+		if request.Custom != nil {
+			http.Error(w, "custom configuration is only valid for the custom benchmark", http.StatusBadRequest)
+			return
+		}
+		startErr = engine.StartBenchmark(
+			r.Context(),
+			request.Name,
+			time.Duration(request.DurationSeconds*float64(time.Second)),
+		)
+	}
+	if startErr != nil {
+		http.Error(w, startErr.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, engine.Status())
 }
 
 // Serve starts a local-only HTTP server and writes a private auth token file.
@@ -715,23 +964,25 @@ func Serve(ctx context.Context, addr, tokenFile string, engine *Engine, autoMoni
 		return errors.New("refusing non-loopback API address")
 	}
 
-	token, err := newToken()
-	if err != nil {
-		return err
-	}
 	if tokenFile == "" {
 		tokenFile = filepath.Join(engine.cfg.DataDir, "api.token")
 	}
 	if err := os.MkdirAll(filepath.Dir(tokenFile), 0o700); err != nil {
 		return fmt.Errorf("create token directory: %w", err)
 	}
-	if err := atomicPrivateFile(tokenFile, []byte(token+"\n")); err != nil {
-		return fmt.Errorf("write API token: %w", err)
+	releaseDiscovery, err := acquireDiscoveryLock(tokenFile + ".lock")
+	if err != nil {
+		return err
 	}
 	addressFile := tokenFile + ".address"
 	defer func() {
-		_ = os.Remove(addressFile)
-		_ = os.Remove(tokenFile)
+		if err := releaseDiscovery(); err != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("release API discovery lock: %w", err))
+		}
+	}()
+	ownedFiles := make([]ownedPrivateFile, 0, 2)
+	defer func() {
+		retErr = errors.Join(retErr, cleanupOwnedPrivateFiles(ownedFiles))
 	}()
 
 	listener, err := net.Listen("tcp", addr)
@@ -743,9 +994,30 @@ func Serve(ctx context.Context, addr, tokenFile string, engine *Engine, autoMoni
 		return err
 	}
 	actual := listener.Addr().String()
-	if err := atomicPrivateFile(addressFile, []byte(actual+"\n")); err != nil {
+	token, err := newToken()
+	if err != nil {
+		return err
+	}
+	tokenData := []byte(token + "\n")
+	tokenIdentity, err := atomicPrivateFile(tokenFile, tokenData)
+	if err != nil {
+		return fmt.Errorf("write API token: %w", err)
+	}
+	ownedFiles = append(ownedFiles, ownedPrivateFile{
+		path:     tokenFile,
+		contents: tokenData,
+		identity: tokenIdentity,
+	})
+	addressData := []byte(actual + "\n")
+	addressIdentity, err := atomicPrivateFile(addressFile, addressData)
+	if err != nil {
 		return fmt.Errorf("write API address: %w", err)
 	}
+	ownedFiles = append(ownedFiles, ownedPrivateFile{
+		path:     addressFile,
+		contents: addressData,
+		identity: addressIdentity,
+	})
 
 	serveCtx, serveCancel := context.WithCancel(ctx)
 	defer serveCancel()
@@ -815,49 +1087,7 @@ func Serve(ctx context.Context, addr, tokenFile string, engine *Engine, autoMoni
 		}
 		writeJSON(w, http.StatusOK, engine.Status())
 	}))
-	mux.HandleFunc("POST /benchmark/start", auth(func(w http.ResponseWriter, r *http.Request) {
-		var request BenchmarkStartRequest
-		if err := decodeJSON(w, r, &request); err != nil {
-			return
-		}
-		if request.Name == "" {
-			http.Error(w, "benchmark name required", http.StatusBadRequest)
-			return
-		}
-		if request.DurationSeconds < 0 || request.DurationSeconds > 86400 {
-			http.Error(w, "duration_seconds must be between 0 and 86400", http.StatusBadRequest)
-			return
-		}
-
-		var startErr error
-		if request.Name == "custom" {
-			if request.Custom == nil {
-				http.Error(w, "custom benchmark configuration required", http.StatusBadRequest)
-				return
-			}
-			spec, err := request.Custom.spec()
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			startErr = engine.StartCustomBenchmark(r.Context(), spec)
-		} else {
-			if request.Custom != nil {
-				http.Error(w, "custom configuration is only valid for the custom benchmark", http.StatusBadRequest)
-				return
-			}
-			startErr = engine.StartBenchmark(
-				r.Context(),
-				request.Name,
-				time.Duration(request.DurationSeconds*float64(time.Second)),
-			)
-		}
-		if startErr != nil {
-			http.Error(w, startErr.Error(), http.StatusBadRequest)
-			return
-		}
-		writeJSON(w, http.StatusOK, engine.Status())
-	}))
+	mux.HandleFunc("POST /benchmark/start", auth(engine.handleBenchmarkStart))
 	mux.HandleFunc("POST /benchmark/stop", auth(func(w http.ResponseWriter, r *http.Request) {
 		stopCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
@@ -976,29 +1206,102 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	}
 }
 
-func atomicPrivateFile(path string, data []byte) error {
+func atomicPrivateFile(path string, data []byte) (os.FileInfo, error) {
 	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*.tmp")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tmpPath := tmp.Name()
 	defer func() { _ = os.Remove(tmpPath) }()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
 	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return err
+		return nil, err
+	}
+	identity, err := tmp.Stat()
+	if err != nil {
+		_ = tmp.Close()
+		return nil, err
 	}
 	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return nil, err
+	}
+	return identity, nil
+}
+
+type ownedPrivateFile struct {
+	path     string
+	contents []byte
+	identity os.FileInfo
+}
+
+func cleanupOwnedPrivateFiles(files []ownedPrivateFile) error {
+	var cleanupErr error
+	for index := len(files) - 1; index >= 0; index-- {
+		if err := removeOwnedPrivateFile(files[index]); err != nil {
+			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("remove API discovery file %q: %w", files[index].path, err))
+		}
+	}
+	return cleanupErr
+}
+
+// removeOwnedPrivateFile refuses to unlink a path unless it still names the
+// same regular file with the exact contents written by this Serve instance.
+// The lifetime discovery lock prevents cooperating servers from racing this
+// check; the identity and content checks protect against unrelated replacement.
+func removeOwnedPrivateFile(owned ownedPrivateFile) error {
+	info, err := os.Lstat(owned.path)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return err
+	case owned.identity == nil:
+		return errors.New("API discovery file identity is missing")
+	case !info.Mode().IsRegular(), info.Size() != int64(len(owned.contents)):
+		return nil
+	case !os.SameFile(owned.identity, info):
+		return nil
+	}
+
+	file, err := os.Open(owned.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		return err
 	}
-	return os.Rename(tmpPath, path)
+	openedInfo, statErr := file.Stat()
+	data, readErr := io.ReadAll(io.LimitReader(file, int64(len(owned.contents))+1))
+	closeErr := file.Close()
+	if err := errors.Join(statErr, readErr, closeErr); err != nil {
+		return err
+	}
+	if !os.SameFile(owned.identity, openedInfo) || !bytes.Equal(data, owned.contents) {
+		return nil
+	}
+
+	current, err := os.Lstat(owned.path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(owned.identity, current) {
+		return nil
+	}
+	return os.Remove(owned.path)
 }
 
 func newToken() (string, error) {

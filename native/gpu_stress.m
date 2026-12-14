@@ -111,6 +111,7 @@ int main(int argc, char **argv) {
         MTLSize threadgroup = MTLSizeMake(threads, 1, 1);
 
         NSDate *end = [NSDate dateWithTimeIntervalSinceNow:seconds];
+        int status = 0;
         unsigned long long loops = 0;
 
         while (keepRunning && [[NSDate date] compare:end] == NSOrderedAscending) {
@@ -132,20 +133,21 @@ int main(int argc, char **argv) {
 
                 for (id<MTLCommandBuffer> commandBuffer in commands) {
                     [commandBuffer waitUntilCompleted];
-                    if ([commandBuffer error]) {
-                        fprintf(stderr, "GPU command error: %s\n", [[commandBuffer.error localizedDescription] UTF8String]);
+                    if (commandBuffer.status == MTLCommandBufferStatusError || commandBuffer.error) {
+                        fprintf(stderr, "GPU command error: %s\n", [(commandBuffer.error.localizedDescription ?: @"unknown Metal error") UTF8String]);
                         keepRunning = 0;
-                        break;
+                        status = 1;
+                    } else {
+                        loops++;
                     }
                 }
             }
 
-            loops += (unsigned long long)p.inflight;
             printf("\rGPU command buffers completed: %llu", loops);
             fflush(stdout);
         }
 
         printf("\nDone. GPU command buffers completed: %llu\n", loops);
-        return 0;
+        return status;
     }
 }

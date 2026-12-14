@@ -24,7 +24,7 @@ It combines a highly concurrent **Go engine**, native CPU/memory/Metal workloads
 - Terminal UI, CLI, authenticated loopback API, and native SwiftUI dashboard
 - Versioned runtime profiles with independent live, sensor, attribution, and durable-log cadences
 - Live-only monitoring and ordinary process nice control without real-time scheduling
-- Frozen legacy Python/zsh implementation for parity and rollback
+- Active legacy Python/zsh compatibility implementation for parity and rollback, plus a frozen v0.12.0 reference snapshot
 
 ## Requirements
 
@@ -51,6 +51,8 @@ open ./dist/MacPowerLab.app
 ```
 
 The bootstrap removes quarantine only from this project directory, builds and ad-hoc signs local executables, runs tests, builds native workloads, and creates the app bundle. It does **not** disable Gatekeeper globally.
+
+Portable source archives keep prebuilt commands under architecture-qualified paths such as `bin/darwin-arm64/macpowerlab`. The local build scripts create `bin/macpowerlab` for the current host; that producer-specific alias is intentionally not stored in portable archives.
 
 ## CLI examples
 
@@ -88,6 +90,11 @@ The bootstrap removes quarantine only from this project directory, builds and ad
 # Application power audit
 ./bin/macpowerlab benchmark app-audit --duration 20m
 
+# Use native workload sources and binaries from custom locations
+./bin/macpowerlab benchmark cpu \
+  --native-dir /path/to/native \
+  --native-bin-dir /path/to/bin/native
+
 # Custom CPU + GPU battery test
 ./bin/macpowerlab benchmark custom \
   --name "CPU and GPU battery test" \
@@ -99,6 +106,24 @@ The bootstrap removes quarantine only from this project directory, builds and ad
   --power-source battery
 ```
 
+
+### Benchmark arguments
+
+Omit a preset duration or use zero for its default. Explicit durations must
+be 1–86400 seconds, including fractional values such as 1.5 seconds. Custom
+baseline and cooldown phases use zero to skip or 1–3600 seconds each.
+Custom CLI workloads default to five minutes. The API requires an explicit
+custom `workload_seconds`.
+
+For memory workloads, `--memory-mb` and custom JSON `memory_mb` use MiB.
+Zero selects automatic sizing (one quarter of physical RAM, rounded down
+to whole MiB and limited to 512–24576 MiB). Explicit values must be
+128–262144 MiB. The upper limit only validates the argument. Choose an
+allocation appropriate for available memory.
+
+`POST /benchmark/start` returns HTTP 400 for invalid plans before starting
+a monitor or reserving a run. Prior progress remains available. Hardware
+availability and workload startup can still fail after acceptance.
 
 ## Cumulative report snapshots
 

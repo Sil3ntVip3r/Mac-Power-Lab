@@ -17,6 +17,12 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - name: Validate legacy tools
+        run: |
+          python3 -m compileall -q legacy
+          python3 -m unittest discover -s legacy/tests -v
+          python3 legacy/mac_power_watch.py --help >/dev/null
+          (cd legacy && sha256sum -c MANIFEST_SHA256.txt)
       - name: Validate
         run: |
           test -z "$(gofmt -l cmd internal)"

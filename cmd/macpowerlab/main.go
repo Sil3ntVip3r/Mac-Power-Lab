@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -33,6 +34,8 @@ import (
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/tui"
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/version"
 )
+
+const maxParseInputBytes int64 = 32 << 20
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -246,8 +249,11 @@ func dataDirOverride(args []string, fallback string) (string, error) {
 	return value, nil
 }
 
-func applyConfiguredPriority(settings model.RuntimeSettings) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+func applyConfiguredPriority(parent context.Context, settings model.RuntimeSettings) error {
+	if parent == nil {
+		return errors.New("priority parent context must not be nil")
+	}
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	return priority.Set(ctx, settings.ProcessNice)
 }
@@ -279,14 +285,14 @@ func runMonitor(args []string) error {
 			return err
 		}
 	}
-	if err := ensureSudo(true); err != nil {
-		return err
-	}
-	if err := applyConfiguredPriority(cfg.Runtime); err != nil {
-		return err
-	}
 	ctx, cancel := signalContext()
 	defer cancel()
+	if err := ensureSudoContext(ctx, true); err != nil {
+		return err
+	}
+	if err := applyConfiguredPriority(ctx, cfg.Runtime); err != nil {
+		return err
+	}
 	if *duration > 0 {
 		var timedCancel context.CancelFunc
 		ctx, timedCancel = context.WithTimeout(ctx, *duration)
@@ -334,13 +340,15 @@ func runApps(args []string) error {
 	if *duration < 2*time.Second || *duration > 10*time.Minute {
 		return errors.New("duration must be between 2s and 10m")
 	}
-	if err := ensureSudo(true); err != nil {
+	rootCtx, rootCancel := signalContext()
+	defer rootCancel()
+	if err := ensureSudoContext(rootCtx, true); err != nil {
 		return err
 	}
-	if err := applyConfiguredPriority(cfg.Runtime); err != nil {
+	if err := applyConfiguredPriority(rootCtx, cfg.Runtime); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), *duration)
+	ctx, cancel := context.WithTimeout(rootCtx, *duration)
 	defer cancel()
 	m, err := collector.NewManager(cfg)
 	if err != nil {
@@ -353,6 +361,9 @@ func runApps(args []string) error {
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stopCancel()
 	if err := m.Stop(stopCtx); err != nil {
+		return err
+	}
+	if err := rootCtx.Err(); err != nil {
 		return err
 	}
 	sample := m.LastSample()
@@ -368,6 +379,23 @@ func runApps(args []string) error {
 		fmt.Printf("%-3d %-28.28s %10.2f %10.2f %10.4f %s\n", i+1, app.Name, app.EstimatedShareW, app.EstimatedDynamicW, app.EstimatedEnergyWh, app.Confidence)
 	}
 	return nil
+}
+
+// benchmarkDurationFlag keeps zero as a sentinel only for explicit zero values.
+func benchmarkDurationFlag(fs *flag.FlagSet, name, usage string) *time.Duration {
+	var duration time.Duration
+	fs.Func(name, usage, func(raw string) error {
+		value, err := time.ParseDuration(raw)
+		if err != nil {
+			return err
+		}
+		if value == 0 && strings.ContainsAny(raw, "123456789") {
+			return errors.New("nonzero duration is below nanosecond precision")
+		}
+		duration = value
+		return nil
+	})
+	return &duration
 }
 
 func runBenchmark(args []string) error {
@@ -395,16 +423,16 @@ func runBenchmark(args []string) error {
 	}
 	fs := flag.NewFlagSet("benchmark "+kind, flag.ContinueOnError)
 	bindings := commonFlags(fs, &cfg)
-	duration := fs.Duration("duration", 0, "preset duration override or custom workload duration")
-	memoryMB := fs.Int("memory-mb", 0, "memory stress allocation in MB; zero uses native default")
+	duration := benchmarkDurationFlag(fs, "duration", "preset duration override or custom workload duration")
+	memoryMB := fs.Int("memory-mb", 0, "memory stress allocation in MiB (128–262144); zero uses native default")
 	profile := fs.String("gpu-profile", "high", "GPU profile: normal, high, extreme")
 	pack := fs.Bool("pack", true, "create compressed session archive after benchmark")
 
 	customCPU := fs.Bool("cpu", false, "custom mode: include CPU stress")
 	customGPU := fs.Bool("gpu", false, "custom mode: include GPU stress")
 	customMemory := fs.Bool("memory", false, "custom mode: include memory stress")
-	customBaseline := fs.Duration("baseline", 0, "custom mode: optional idle baseline duration")
-	customCooldown := fs.Duration("cooldown", 0, "custom mode: optional cooldown duration")
+	customBaseline := benchmarkDurationFlag(fs, "baseline", "custom mode: optional idle baseline duration")
+	customCooldown := benchmarkDurationFlag(fs, "cooldown", "custom mode: optional cooldown duration")
 	customPower := fs.String("power-source", "any", "custom mode: any, battery, or ac")
 	customName := fs.String("name", "Custom workload", "custom mode display name")
 
@@ -417,7 +445,7 @@ func runBenchmark(args []string) error {
 	if *duration < 0 || *duration > 24*time.Hour {
 		return errors.New("duration must be between 0 and 24h")
 	}
-	if *memoryMB < 0 || *memoryMB > 262144 {
+	if *memoryMB < 0 || *memoryMB > benchmark.MaxMemoryMB {
 		return errors.New("memory-mb must be between 0 and 262144")
 	}
 	if *profile != "normal" && *profile != "high" && *profile != "extreme" {
@@ -455,34 +483,36 @@ func runBenchmark(args []string) error {
 		return err
 	}
 
-	if err := ensureSudo(true); err != nil {
+	options := benchmarkCLIOptions(fs, cfg, projectRoot(), *memoryMB, *profile)
+	if err := benchmark.ValidatePlan(plan, options); err != nil {
 		return err
 	}
-	if err := applyConfiguredPriority(cfg.Runtime); err != nil {
-		return err
-	}
+
 	ctx, cancel := signalContext()
 	defer cancel()
+	if err := ensureSudoContext(ctx, true); err != nil {
+		return err
+	}
+	if err := applyConfiguredPriority(ctx, cfg.Runtime); err != nil {
+		return err
+	}
 	m, err := collector.NewManager(cfg)
 	if err != nil {
 		return err
 	}
-	if err := m.Start(ctx, map[string]string{"command": "benchmark", "plan": kind}); err != nil {
+	monitorCtx, stopMonitor, err := startBenchmarkMonitor(ctx, func(parent context.Context) error {
+		return m.Start(parent, map[string]string{"command": "benchmark", "plan": kind})
+	})
+	if err != nil {
 		return err
 	}
+	defer stopMonitor()
 	controller := benchmark.New(m)
-	root := projectRoot()
-	options := benchmark.Options{
-		NativeDir:   filepath.Join(root, "native"),
-		BinDir:      filepath.Join(root, "bin", "native"),
-		MemoryMB:    *memoryMB,
-		GPUProfile:  *profile,
-		ProcessNice: cfg.Runtime.ProcessNice,
-	}
 
 	tuiDone := make(chan error, 1)
-	go func() { tuiDone <- tui.Run(ctx, m, controller, !cfg.NoColor) }()
+	go func() { tuiDone <- tui.Run(monitorCtx, m, controller, !cfg.NoColor) }()
 	runErr := controller.Run(ctx, plan, options)
+	stopMonitor()
 	cancel()
 
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -515,11 +545,53 @@ func runBenchmark(args []string) error {
 	return runErr
 }
 
+// Forward signals during startup. Once Start succeeds, the CLI owns
+// monitor cancellation until Run has attempted its terminal write.
+func startBenchmarkMonitor(root context.Context, start func(context.Context) error) (context.Context, context.CancelFunc, error) {
+	if err := root.Err(); err != nil {
+		return nil, nil, err
+	}
+	monitor, cancel := context.WithCancel(context.WithoutCancel(root))
+	stop := context.AfterFunc(root, cancel)
+	err := start(monitor)
+	stop()
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
+	return monitor, cancel, nil
+}
+
 func powerRequirementLabel(source string) string {
 	if source == "" {
 		return "Any power"
 	}
 	return source
+}
+
+func benchmarkCLIOptions(
+	fs *flag.FlagSet,
+	cfg config.Config,
+	root string,
+	memoryMB int,
+	profile string,
+) benchmark.Options {
+	options := benchmark.Options{
+		NativeDir:   filepath.Join(root, "native"),
+		BinDir:      filepath.Join(root, "bin", "native"),
+		MemoryMB:    memoryMB,
+		GPUProfile:  profile,
+		ProcessNice: cfg.Runtime.ProcessNice,
+	}
+	fs.Visit(func(value *flag.Flag) {
+		switch value.Name {
+		case "native-dir":
+			options.NativeDir = cfg.NativeDir
+		case "native-bin-dir":
+			options.BinDir = cfg.NativeBinDir
+		}
+	})
+	return options
 }
 
 func runBuildNative(args []string) error {
@@ -530,7 +602,9 @@ func runBuildNative(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	return benchmark.BuildNative(context.Background(), *native, *bin)
+	ctx, cancel := signalContext()
+	defer cancel()
+	return benchmark.BuildNative(ctx, *native, *bin)
 }
 
 func runReport(args []string) error {
@@ -591,10 +665,12 @@ func runSensors(args []string) error {
 	if len(args) == 0 || args[0] != "scan" {
 		return errors.New("usage: macpowerlab sensors scan")
 	}
-	if err := ensureSudo(true); err != nil {
+	rootCtx, rootCancel := signalContext()
+	defer rootCancel()
+	if err := ensureSudoContext(rootCtx, true); err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(rootCtx, 20*time.Second)
 	defer cancel()
 	sample, err := collector.CollectOnce(ctx)
 	if err != nil {
@@ -669,33 +745,64 @@ func runSupport(args []string) error {
 	return nil
 }
 
-func runParity(args []string) error {
+type parityCommandOptions struct {
+	cfg        config.Config
+	iterations int
+	output     string
+	legacyDir  string
+}
+
+func parseParityCommandOptions(args []string) (parityCommandOptions, error) {
 	cfg := config.Default()
 	fs := flag.NewFlagSet("parity", flag.ContinueOnError)
 	bindings := commonFlags(fs, &cfg)
 	iterations := fs.Int("iterations", 3, "number of live comparisons")
-	output := fs.String("output", filepath.Join(cfg.DataDir, "parity_report.json"), "report path")
+	output := fs.String("output", "", "report path; defaults under the selected data directory")
 	legacyDir := fs.String("legacy-dir", filepath.Join(projectRoot(), "legacy"), "legacy implementation directory")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return parityCommandOptions{}, err
 	}
 	if err := bindings.apply(fs); err != nil {
-		return err
+		return parityCommandOptions{}, err
 	}
 	if *iterations < 1 || *iterations > 100 {
-		return errors.New("iterations must be between 1 and 100")
+		return parityCommandOptions{}, errors.New("iterations must be between 1 and 100")
 	}
-	if err := ensureSudo(true); err != nil {
-		return err
+	resolvedOutput := *output
+	if resolvedOutput == "" {
+		resolvedOutput = filepath.Join(cfg.DataDir, "parity_report.json")
 	}
-	if err := os.MkdirAll(filepath.Dir(*output), 0o700); err != nil {
-		return err
-	}
-	reportValue, err := parity.Run(context.Background(), *legacyDir, *output, *iterations)
+	return parityCommandOptions{
+		cfg:        cfg,
+		iterations: *iterations,
+		output:     resolvedOutput,
+		legacyDir:  *legacyDir,
+	}, nil
+}
+
+func runParity(args []string) error {
+	options, err := parseParityCommandOptions(args)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Parity passed: %t; report: %s\n", reportValue.Passed, *output)
+	ctx, cancel := signalContext()
+	defer cancel()
+	if err := ensureSudoContext(ctx, true); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(options.output), 0o700); err != nil {
+		return err
+	}
+	reportValue, err := parity.Run(
+		ctx,
+		options.legacyDir,
+		options.output,
+		options.iterations,
+	)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Parity passed: %t; report: %s\n", reportValue.Passed, options.output)
 	if !reportValue.Passed {
 		return errors.New("parity differences exceeded tolerances")
 	}
@@ -707,20 +814,24 @@ func runParse(args []string) error {
 		return errors.New("usage: macpowerlab parse plist|powermetrics|legacy-csv FILE")
 	}
 	kind, path := args[0], args[1]
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
 	encoder := json.NewEncoder(os.Stdout)
 	encoder.SetIndent("", "  ")
 	switch kind {
 	case "plist":
+		data, err := readBoundedParseInput(path)
+		if err != nil {
+			return err
+		}
 		v, err := plistx.Parse(data)
 		if err != nil {
 			return err
 		}
 		return encoder.Encode(v)
 	case "powermetrics":
+		data, err := readBoundedParseInput(path)
+		if err != nil {
+			return err
+		}
 		values, err := plistx.ParseNUL(data)
 		if err != nil {
 			return err
@@ -744,7 +855,27 @@ func runParse(args []string) error {
 	}
 }
 
+func readBoundedParseInput(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxParseInputBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read parse input: %w", err)
+	}
+	if int64(len(data)) > maxParseInputBytes {
+		return nil, fmt.Errorf("parse input exceeds %d-byte input limit", maxParseInputBytes)
+	}
+	return data, nil
+}
+
 func runServe(args []string) error {
+	callerDir, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("get serve working directory: %w", err)
+	}
 	cfg, err := loadRuntimeConfig(args)
 	if err != nil {
 		return err
@@ -760,19 +891,47 @@ func runServe(args []string) error {
 	if err := bindings.apply(fs); err != nil {
 		return err
 	}
-	if err := cfg.Prepare(); err != nil {
+	if err := resolveServePaths(callerDir, projectRoot(), &cfg, tokenFile); err != nil {
 		return err
 	}
-	// The bundled SwiftUI app may launch the backend from the user's home
-	// directory. Move to the resource root so native and legacy assets resolve.
-	if root := projectRoot(); root != "." {
-		if err := os.Chdir(root); err != nil {
-			return fmt.Errorf("change to MacPowerLab resource root: %w", err)
-		}
+	if err := cfg.Prepare(); err != nil {
+		return err
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
 	return server.Serve(ctx, *addr, *tokenFile, server.NewEngine(cfg), *autoMonitor)
+}
+
+func resolveServePaths(callerDir, resourceRoot string, cfg *config.Config, tokenFile *string) error {
+	if cfg == nil || tokenFile == nil {
+		return errors.New("serve paths are not initialized")
+	}
+	callerDir, err := filepath.Abs(callerDir)
+	if err != nil {
+		return fmt.Errorf("resolve serve working directory: %w", err)
+	}
+	if resourceRoot == "." {
+		resourceRoot = callerDir
+	} else if !filepath.IsAbs(resourceRoot) {
+		resourceRoot = filepath.Join(callerDir, resourceRoot)
+	}
+	resourceRoot = filepath.Clean(resourceRoot)
+
+	cfg.DataDir = resolvePathFrom(callerDir, cfg.DataDir)
+	if *tokenFile != "" {
+		*tokenFile = resolvePathFrom(callerDir, *tokenFile)
+	}
+	cfg.LegacyDir = resolvePathFrom(resourceRoot, cfg.LegacyDir)
+	cfg.NativeDir = resolvePathFrom(resourceRoot, cfg.NativeDir)
+	cfg.NativeBinDir = resolvePathFrom(resourceRoot, cfg.NativeBinDir)
+	return nil
+}
+
+func resolvePathFrom(base, value string) string {
+	if filepath.IsAbs(value) {
+		return filepath.Clean(value)
+	}
+	return filepath.Clean(filepath.Join(base, value))
 }
 
 func runLegacy(args []string) error {
@@ -785,11 +944,14 @@ func runLegacy(args []string) error {
 	return legacy.RunScript(ctx, filepath.Join(root, "legacy"), args[0], args[1:]...)
 }
 
-func ensureSudo(interactive bool) error {
+func ensureSudoContext(parent context.Context, interactive bool) error {
+	if parent == nil {
+		return errors.New("sudo parent context must not be nil")
+	}
 	if runtime.GOOS != "darwin" {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
 	defer cancel()
 	return execx.EnsureSudo(ctx, interactive)
 }

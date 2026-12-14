@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,18 +19,21 @@ import (
 )
 
 type fakeEngineMonitor struct {
-	mu           sync.Mutex
-	startErr     error
-	stopErr      error
-	started      int
-	stopped      int
-	flushed      int
-	phase        string
-	sample       *model.PowerSample
-	session      model.Session
-	dir          string
-	sessionStore *store.SessionStore
-	cadence      model.CadenceDiagnostics
+	mu                    sync.Mutex
+	startErr              error
+	stopErr               error
+	completeWithStopError bool
+	started               int
+	stopped               int
+	flushed               int
+	phase                 string
+	sample                *model.PowerSample
+	session               model.Session
+	dir                   string
+	sessionStore          *store.SessionStore
+	cadence               model.CadenceDiagnostics
+	done                  chan struct{}
+	doneOnce              sync.Once
 }
 
 func (f *fakeEngineMonitor) Start(context.Context, map[string]string) error {
@@ -41,7 +46,21 @@ func (f *fakeEngineMonitor) Stop(context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.stopped++
+	if f.stopErr == nil || f.completeWithStopError {
+		if f.done == nil {
+			f.done = make(chan struct{})
+		}
+		f.doneOnce.Do(func() { close(f.done) })
+	}
 	return f.stopErr
+}
+func (f *fakeEngineMonitor) Done() <-chan struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.done == nil {
+		f.done = make(chan struct{})
+	}
+	return f.done
 }
 func (f *fakeEngineMonitor) FlushPending() error {
 	f.mu.Lock()
@@ -74,6 +93,21 @@ func (f *fakeEngineMonitor) Snapshot() (store.SessionSnapshot, error) {
 		return f.sessionStore.Snapshot()
 	}
 	return store.SnapshotDir(f.dir)
+}
+
+type blockingStartEngineMonitor struct {
+	*fakeEngineMonitor
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (f *blockingStartEngineMonitor) Start(
+	ctx context.Context,
+	metadata map[string]string,
+) error {
+	close(f.entered)
+	<-f.release
+	return f.fakeEngineMonitor.Start(ctx, metadata)
 }
 
 type fakeEngineBenchmark struct {
@@ -248,6 +282,108 @@ func TestStopMonitorCancelsAndWaitsForBenchmark(t *testing.T) {
 	}
 }
 
+func TestStopBenchmarkPrefersCompletedRunOverCancelledContext(t *testing.T) {
+	engine := newEngine(config.Default(), testEngineDependencies(nil, newFakeEngineBenchmark()))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for range 100 {
+		done := make(chan struct{})
+		close(done)
+		run := &benchmarkRun{
+			cancel: func() {},
+			done:   done,
+		}
+		engine.run = run
+		if err := engine.StopBenchmark(ctx); err != nil {
+			t.Fatalf("completed benchmark stop returned %v", err)
+		}
+		if engine.run != nil {
+			t.Fatal("completed benchmark remained published")
+		}
+	}
+}
+
+func TestStopBenchmarkKeepsIncompleteRunPublishedOnTimeout(t *testing.T) {
+	engine := newEngine(config.Default(), testEngineDependencies(nil, newFakeEngineBenchmark()))
+	run := &benchmarkRun{
+		cancel: func() {},
+		done:   make(chan struct{}),
+	}
+	engine.run = run
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := engine.StopBenchmark(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("incomplete benchmark stop error=%v want cancellation", err)
+	}
+	if engine.run != run {
+		t.Fatal("incomplete benchmark was unpublished")
+	}
+}
+
+func TestStopMonitorUnpublishesCompletedMonitorWithCloseError(t *testing.T) {
+	closeFailure := errors.New("injected store close failure")
+	var creations atomic.Int64
+	engine := newEngine(
+		config.Default(),
+		testEngineDependencies(func() (monitor, error) {
+			creations.Add(1)
+			return &fakeEngineMonitor{
+				stopErr:               closeFailure,
+				completeWithStopError: true,
+				sample:                &model.PowerSample{},
+				session:               model.Session{ID: "session"},
+				dir:                   t.TempDir(),
+			}, nil
+		}, newFakeEngineBenchmark()),
+	)
+	if err := engine.StartMonitor(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	err := engine.StopMonitor(context.Background())
+	if !errors.Is(err, closeFailure) {
+		t.Fatalf("stop error=%v want close failure", err)
+	}
+	if engine.Status().MonitorRunning {
+		t.Fatal("completed monitor remained published after terminal close error")
+	}
+	if err := engine.StartMonitor(context.Background()); err != nil {
+		t.Fatalf("replacement monitor could not start: %v", err)
+	}
+	if got := creations.Load(); got != 2 {
+		t.Fatalf("monitor creations=%d want=2", got)
+	}
+}
+
+func TestStopMonitorKeepsIncompleteFailurePublished(t *testing.T) {
+	stopFailure := errors.New("injected incomplete shutdown")
+	fake := &fakeEngineMonitor{
+		stopErr: stopFailure,
+		sample:  &model.PowerSample{},
+		session: model.Session{ID: "session"},
+		dir:     t.TempDir(),
+	}
+	engine := newEngine(
+		config.Default(),
+		testEngineDependencies(
+			func() (monitor, error) { return fake, nil },
+			newFakeEngineBenchmark(),
+		),
+	)
+	if err := engine.StartMonitor(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	err := engine.StopMonitor(context.Background())
+	if !errors.Is(err, stopFailure) {
+		t.Fatalf("stop error=%v want incomplete failure", err)
+	}
+	if !engine.Status().MonitorRunning {
+		t.Fatal("incompletely stopped monitor was unpublished")
+	}
+}
+
 func TestCompletedRunCannotClearNewBenchmark(t *testing.T) {
 	fake := &fakeEngineMonitor{
 		sample:  &model.PowerSample{Battery: model.BatterySample{PowerSource: "Battery Power"}},
@@ -332,18 +468,25 @@ func TestEngineGenerateReportCreatesCumulativeArtifacts(t *testing.T) {
 }
 
 func TestCancelledEngineContextRejectsNewMonitor(t *testing.T) {
+	var sudoCalls, priorityCalls, monitorCreations atomic.Int64
 	fake := &fakeEngineMonitor{
 		sample:  &model.PowerSample{},
 		session: model.Session{ID: "session"},
 		dir:     t.TempDir(),
 	}
-	engine := newEngine(
-		config.Default(),
-		testEngineDependencies(
-			func() (monitor, error) { return fake, nil },
-			newFakeEngineBenchmark(),
-		),
-	)
+	deps := testEngineDependencies(func() (monitor, error) {
+		monitorCreations.Add(1)
+		return fake, nil
+	}, newFakeEngineBenchmark())
+	deps.ensureSudo = func(context.Context, bool) error {
+		sudoCalls.Add(1)
+		return nil
+	}
+	deps.setPriority = func(context.Context, int) error {
+		priorityCalls.Add(1)
+		return nil
+	}
+	engine := newEngine(config.Default(), deps)
 	root, cancel := context.WithCancel(context.Background())
 	engine.bindContext(root)
 	cancel()
@@ -355,6 +498,214 @@ func TestCancelledEngineContextRejectsNewMonitor(t *testing.T) {
 	fake.mu.Unlock()
 	if started != 0 {
 		t.Fatalf("monitor started %d times", started)
+	}
+	if got := sudoCalls.Load(); got != 0 {
+		t.Fatalf("sudo side effects=%d", got)
+	}
+	if got := priorityCalls.Load(); got != 0 {
+		t.Fatalf("priority side effects=%d", got)
+	}
+	if got := monitorCreations.Load(); got != 0 {
+		t.Fatalf("monitor creations=%d", got)
+	}
+}
+
+func TestEngineContextCancellationInterruptsMonitorStartup(t *testing.T) {
+	var monitorCreations atomic.Int64
+	priorityStarted := make(chan struct{})
+	deps := testEngineDependencies(func() (monitor, error) {
+		monitorCreations.Add(1)
+		return &fakeEngineMonitor{}, nil
+	}, newFakeEngineBenchmark())
+	deps.setPriority = func(ctx context.Context, _ int) error {
+		close(priorityStarted)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	engine := newEngine(config.Default(), deps)
+	root, cancelRoot := context.WithCancel(context.Background())
+	engine.bindContext(root)
+
+	result := make(chan error, 1)
+	go func() {
+		result <- engine.StartMonitor(context.Background())
+	}()
+	select {
+	case <-priorityStarted:
+	case <-time.After(time.Second):
+		t.Fatal("priority setup did not start")
+	}
+	cancelRoot()
+
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("start error=%v want engine cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("engine cancellation did not interrupt monitor startup")
+	}
+	if got := monitorCreations.Load(); got != 0 {
+		t.Fatalf("monitor creations=%d want=0", got)
+	}
+}
+
+func TestStartMonitorCancellationAfterManagerStartCleansWithoutPublishing(t *testing.T) {
+	for _, cancelTarget := range []string{"startup context", "engine context"} {
+		t.Run(cancelTarget, func(t *testing.T) {
+			cleanupFailure := errors.New("injected canceled-start cleanup failure")
+			fake := &fakeEngineMonitor{
+				stopErr:               cleanupFailure,
+				completeWithStopError: true,
+				sample:                &model.PowerSample{},
+				session:               model.Session{ID: "canceled-start"},
+				dir:                   t.TempDir(),
+			}
+			blocking := &blockingStartEngineMonitor{
+				fakeEngineMonitor: fake,
+				entered:           make(chan struct{}),
+				release:           make(chan struct{}),
+			}
+			var benchmarkCreations atomic.Int64
+			deps := testEngineDependencies(
+				func() (monitor, error) { return blocking, nil },
+				newFakeEngineBenchmark(),
+			)
+			deps.newBenchmark = func(benchmark.Monitor) benchmarkRunner {
+				benchmarkCreations.Add(1)
+				return newFakeEngineBenchmark()
+			}
+			engine := newEngine(config.Default(), deps)
+
+			startupCtx := context.Background()
+			cancelStartup := func() {}
+			switch cancelTarget {
+			case "startup context":
+				startupCtx, cancelStartup = context.WithCancel(context.Background())
+			case "engine context":
+				root, cancelRoot := context.WithCancel(context.Background())
+				engine.bindContext(root)
+				cancelStartup = cancelRoot
+			default:
+				t.Fatalf("unknown cancellation target %q", cancelTarget)
+			}
+
+			result := make(chan error, 1)
+			go func() { result <- engine.StartMonitor(startupCtx) }()
+			select {
+			case <-blocking.entered:
+			case <-time.After(time.Second):
+				cancelStartup()
+				close(blocking.release)
+				t.Fatal("monitor Start did not block")
+			}
+			cancelStartup()
+			close(blocking.release)
+
+			startErr := <-result
+			if !errors.Is(startErr, context.Canceled) || !errors.Is(startErr, cleanupFailure) {
+				t.Fatalf("StartMonitor error=%v want cancellation and cleanup failure", startErr)
+			}
+			fake.mu.Lock()
+			started, stopped := fake.started, fake.stopped
+			fake.mu.Unlock()
+			if started != 1 || stopped != 1 {
+				t.Fatalf("monitor starts=%d stops=%d want 1/1", started, stopped)
+			}
+			if got := benchmarkCreations.Load(); got != 0 {
+				t.Fatalf("benchmark controllers created=%d want=0", got)
+			}
+			if engine.Status().MonitorRunning {
+				t.Fatal("canceled startup monitor was published")
+			}
+		})
+	}
+}
+
+func TestCanceledStartupRetainsIncompleteMonitorUntilStopCompletes(t *testing.T) {
+	cleanupTimeout := fmt.Errorf("injected canceled-start cleanup: %w", context.DeadlineExceeded)
+	first := &fakeEngineMonitor{
+		stopErr: cleanupTimeout,
+		sample:  &model.PowerSample{},
+		session: model.Session{ID: "stopping-start"},
+		dir:     t.TempDir(),
+	}
+	blocking := &blockingStartEngineMonitor{
+		fakeEngineMonitor: first,
+		entered:           make(chan struct{}),
+		release:           make(chan struct{}),
+	}
+	replacement := &fakeEngineMonitor{
+		sample:  &model.PowerSample{},
+		session: model.Session{ID: "replacement"},
+		dir:     t.TempDir(),
+	}
+	var monitorCreations, benchmarkCreations atomic.Int64
+	deps := testEngineDependencies(func() (monitor, error) {
+		switch monitorCreations.Add(1) {
+		case 1:
+			return blocking, nil
+		default:
+			return replacement, nil
+		}
+	}, newFakeEngineBenchmark())
+	deps.newBenchmark = func(benchmark.Monitor) benchmarkRunner {
+		benchmarkCreations.Add(1)
+		return newFakeEngineBenchmark()
+	}
+	engine := newEngine(config.Default(), deps)
+
+	startupCtx, cancelStartup := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() { result <- engine.StartMonitor(startupCtx) }()
+	select {
+	case <-blocking.entered:
+	case <-time.After(time.Second):
+		cancelStartup()
+		close(blocking.release)
+		t.Fatal("monitor Start did not block")
+	}
+	cancelStartup()
+	close(blocking.release)
+	startErr := <-result
+	if !errors.Is(startErr, context.Canceled) || !errors.Is(startErr, context.DeadlineExceeded) {
+		t.Fatalf("StartMonitor error=%v want cancellation and cleanup timeout", startErr)
+	}
+	if !engine.Status().MonitorRunning {
+		t.Fatal("incompletely stopped startup monitor ownership was dropped")
+	}
+	if err := engine.StartMonitor(context.Background()); !errors.Is(err, ErrMonitorStopping) {
+		t.Fatalf("replacement start error=%v want ErrMonitorStopping", err)
+	}
+	if got := monitorCreations.Load(); got != 1 {
+		t.Fatalf("monitor creations=%d want=1 before cleanup completes", got)
+	}
+	if got := benchmarkCreations.Load(); got != 0 {
+		t.Fatalf("benchmark controllers created for stopping monitor=%d", got)
+	}
+
+	first.mu.Lock()
+	first.stopErr = nil
+	first.mu.Unlock()
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), time.Second)
+	defer stopCancel()
+	if err := engine.StopMonitor(stopCtx); err != nil {
+		t.Fatalf("complete retained monitor stop: %v", err)
+	}
+	if engine.Status().MonitorRunning {
+		t.Fatal("completed retained monitor remained published")
+	}
+	if err := engine.StartMonitor(context.Background()); err != nil {
+		t.Fatalf("replacement start after cleanup: %v", err)
+	}
+	if got := monitorCreations.Load(); got != 2 {
+		t.Fatalf("monitor creations=%d want=2 after cleanup", got)
+	}
+	if got := benchmarkCreations.Load(); got != 1 {
+		t.Fatalf("benchmark controllers=%d want=1 for replacement", got)
+	}
+	if err := engine.StopMonitor(context.Background()); err != nil {
+		t.Fatalf("stop replacement monitor: %v", err)
 	}
 }
 
@@ -694,6 +1045,161 @@ func TestApplyRuntimeSettingsRejectsRunningBenchmarkWithoutSideEffects(t *testin
 		t.Fatalf("monitor stopped during rejected update: %d", stopped)
 	}
 	if err := engine.StopMonitor(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type recordingMonitor struct {
+	*fakeEngineMonitor
+	ctx context.Context
+}
+
+func (m *recordingMonitor) Start(ctx context.Context, _ map[string]string) error {
+	m.ctx = ctx
+	return nil
+}
+
+type recordingRunner struct {
+	m                          *recordingMonitor
+	started, canceled, release chan struct{}
+	failure                    error
+}
+
+func (r *recordingRunner) Progress() model.BenchmarkProgress {
+	return model.BenchmarkProgress{Running: true}
+}
+func (r *recordingRunner) Run(ctx context.Context, _ benchmark.Plan, _ benchmark.Options) error {
+	close(r.started)
+	<-ctx.Done()
+	close(r.canceled)
+	<-r.release
+	if r.failure != nil {
+		return errors.Join(ctx.Err(), fmt.Errorf("record benchmark phase result: %w", r.failure))
+	}
+	return errors.Join(ctx.Err(), r.m.sessionStore.WriteTestRun(model.TestRun{ID: "phase", Status: "stopped", StartedAt: time.Now()}))
+}
+
+func TestLifecycleRootRecording(t *testing.T) {
+	for _, failure := range []error{nil, errors.New("disk full"), context.DeadlineExceeded} {
+		t.Run(fmt.Sprint(failure), func(t *testing.T) { testRootRecording(t, failure) })
+	}
+}
+
+func testRootRecording(t *testing.T, failure error) {
+	st, err := store.NewSessionWithOptions(t.TempDir(), model.Session{ID: "live", StartedAt: time.Now()}, store.SessionOptions{SampleLogging: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := &recordingMonitor{fakeEngineMonitor: &fakeEngineMonitor{sessionStore: st, dir: st.Dir}}
+	r := &recordingRunner{failure: failure, m: m, started: make(chan struct{}), canceled: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(r.release) })
+	defer release()
+	e := newEngine(config.Default(), testEngineDependencies(func() (monitor, error) { return m, nil }, r))
+	root, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	e.bindContext(root)
+	if err := e.StartBenchmark(context.Background(), "cpu", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	<-r.started
+	e.mu.RLock()
+	run := e.run
+	e.mu.RUnlock()
+	if failure != nil {
+		expired := expiredContext(t)
+		if err := e.StopBenchmark(expired); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stop benchmark: %v", err)
+		}
+		if err := e.StopMonitor(expired); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("stop monitor: %v", err)
+		}
+		if !e.benchmarkReserved() || !e.Status().MonitorRunning || !e.Status().Benchmark.Running {
+			t.Fatal("lost pending ownership")
+		}
+		if _, err := e.ApplyRuntimeSettings(context.Background(), e.RuntimeSettings()); !errors.Is(err, ErrBenchmarkRunning) {
+			t.Fatalf("settings: %v", err)
+		}
+		if err := e.StartBenchmark(context.Background(), "quick", 0); err == nil {
+			t.Fatal("overlapping run")
+		}
+	}
+	cancel()
+	select {
+	case <-r.canceled:
+	case <-time.After(time.Second):
+		t.Fatal("root did not cancel workload")
+	}
+	if failure != nil {
+		if err := e.Close(expiredContext(t)); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("premature Close: %v", err)
+		}
+	}
+	if m.ctx.Err() != nil {
+		t.Error("monitor canceled before recording")
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	release()
+	<-run.done
+	select {
+	case <-m.ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("root did not release monitor")
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if e.benchmarkReserved() {
+		t.Fatal("completed run still published")
+	}
+	if err := e.StartBenchmark(context.Background(), "quick", 0); !errors.Is(err, context.Canceled) {
+		t.Fatalf("root admitted new run: %v", err)
+	}
+	if failure != nil {
+		if err := e.Close(context.Background()); !errors.Is(err, failure) || !errors.Is(err, context.Canceled) {
+			t.Fatalf("lost recording failure: %v", err)
+		}
+		status := e.Status()
+		if status.MonitorRunning || !strings.Contains(strings.Join(status.Errors, " "), "record benchmark phase result") {
+			t.Fatalf("shutdown status: %+v", status)
+		}
+		return
+	}
+	data, err := os.ReadFile(filepath.Join(st.Dir, "test_runs.jsonl"))
+	if err != nil || !strings.Contains(string(data), `"status":"stopped"`) {
+		t.Fatalf("terminal record missing: %s %v", data, err)
+	}
+	if err := e.Close(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func expiredContext(t *testing.T) context.Context {
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestLifecycleConcurrentStopDeadlines(t *testing.T) {
+	e := newEngine(config.Default(), testEngineDependencies(nil, nil))
+	canceled := make(chan struct{})
+	run := &benchmarkRun{cancel: sync.OnceFunc(func() { close(canceled) }), done: make(chan struct{})}
+	e.run = run
+	result := make(chan error, 1)
+	go func() { result <- e.StopMonitor(context.Background()) }()
+	<-canceled
+	for _, stop := range []func(context.Context) error{e.StopMonitor, e.StopBenchmark} {
+		if err := stop(expiredContext(t)); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("queued stop: %v", err)
+		}
+	}
+	if !e.benchmarkReserved() {
+		t.Fatal("queued stop cleared active run")
+	}
+	close(run.done)
+	if err := <-result; err != nil {
 		t.Fatal(err)
 	}
 }

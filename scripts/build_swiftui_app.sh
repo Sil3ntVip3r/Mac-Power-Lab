@@ -38,10 +38,25 @@ echo "[3/8] Building native benchmark workloads..."
 
 echo "[4/8] Creating app bundle..."
 rm -rf "$APP"
-mkdir -p "$MACOS" "$RES/bin/native"
+mkdir -p "$MACOS"
 
 echo "[5/8] Compiling SwiftUI frontend..."
-swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14.0" \
+case "$(uname -m)" in
+  arm64)
+    APP_ARCHITECTURE=arm64
+    SWIFT_ARCHITECTURE=arm64
+    ;;
+  x86_64)
+    APP_ARCHITECTURE=amd64
+    SWIFT_ARCHITECTURE=x86_64
+    ;;
+  *)
+    echo "Unsupported macOS architecture: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+MINIMUM_MACOS=$(GOOS=darwin GOARCH="$APP_ARCHITECTURE" go run ./cmd/releasepack minimum-macos)
+swiftc -O -parse-as-library -target "${SWIFT_ARCHITECTURE}-apple-macos${MINIMUM_MACOS}" \
   -framework SwiftUI -framework AppKit \
   swiftui/Sources/MacPowerLabApp/*.swift \
   -o "$MACOS/MacPowerLabApp"
@@ -52,12 +67,15 @@ if [[ ! -x "$MACOS/MacPowerLabApp" ]]; then
 fi
 
 echo "[6/8] Copying backend and workloads..."
-cp bin/macpowerlab "$RES/macpowerlab"
-cp -R native contracts legacy "$RES/"
-cp bin/native/cpu_stress bin/native/memory_stress bin/native/gpu_stress "$RES/bin/native/"
-chmod +x "$MACOS/MacPowerLabApp" "$RES/macpowerlab" "$RES/bin/native/"*
+GOOS=darwin GOARCH="$APP_ARCHITECTURE" go run ./cmd/releasepack stage --profile app --architecture "$APP_ARCHITECTURE" --root "$ROOT" --destination "$RES"
+for target in "$MACOS/MacPowerLabApp" "$RES/macpowerlab" "$RES/bin/native/cpu_stress" "$RES/bin/native/memory_stress" "$RES/bin/native/gpu_stress"; do
+  [[ -x "$target" ]] || { echo "Required app executable missing: $target" >&2; exit 1; }
+done
 
-cat > "$CONTENTS/Info.plist" <<'PLIST'
+VERSION=$(GOOS=darwin GOARCH="$APP_ARCHITECTURE" go run ./cmd/releasepack version)
+BUNDLE_VERSION="${VERSION//./}"
+
+cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -66,9 +84,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 <key>CFBundleName</key><string>MacPowerLab</string>
 <key>CFBundleDisplayName</key><string>MacPowerLab</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>1.5.0</string>
-<key>CFBundleVersion</key><string>150</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>CFBundleShortVersionString</key><string>$VERSION</string>
+<key>CFBundleVersion</key><string>$BUNDLE_VERSION</string>
+<key>LSMinimumSystemVersion</key><string>$MINIMUM_MACOS</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST

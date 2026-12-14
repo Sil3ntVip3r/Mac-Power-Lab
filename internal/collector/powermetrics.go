@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	maxPowermetricsFrame = 16 << 20
-	maxTasksOutput       = 32 << 20
+	maxPowermetricsFrame  = 16 << 20
+	maxTasksOutput        = 32 << 20
+	powermetricsStopGrace = time.Second
 )
 
 // PowermetricsSnapshot is one machine-readable powermetrics sample.
@@ -85,6 +86,11 @@ func (p *PowermetricsCollector) run(
 			backoff = minDuration(backoff*2, 30*time.Second)
 			continue
 		}
+		stopTermination, terminationDone := watchPowermetricsCancellation(
+			ctx,
+			cmd,
+			powermetricsStopGrace,
+		)
 
 		type stderrResult struct {
 			data      []byte
@@ -98,7 +104,8 @@ func (p *PowermetricsCollector) run(
 		}()
 
 		reader := bufio.NewReaderSize(stdout, 256<<10)
-		samples := 0
+		candidateValid := false
+		streamEnded := false
 		for ctx.Err() == nil {
 			frame, readErr := readNULFrame(reader, maxPowermetricsFrame)
 			if len(bytes.TrimSpace(frame)) > 0 {
@@ -107,11 +114,12 @@ func (p *PowermetricsCollector) run(
 					nonblockErr(errCh, fmt.Errorf("parse powermetrics plist: %w", parseErr))
 				} else if root := asMap(value); root != nil {
 					snapshot := ParsePowermetrics(root)
-					samples++
+					candidateValid = candidateValid || snapshot.Status == "ok"
 					publishLatest(ctx, out, snapshot)
 				}
 			}
 			if readErr != nil {
+				streamEnded = true
 				if !errors.Is(readErr, io.EOF) && ctx.Err() == nil {
 					nonblockErr(errCh, fmt.Errorf("powermetrics stream: %w", readErr))
 				}
@@ -119,7 +127,14 @@ func (p *PowermetricsCollector) run(
 			}
 		}
 
-		waitErr := cmd.Wait()
+		waitErr := finishPowermetricsProcess(ctx, cmd, streamEnded)
+		if ctx.Err() == nil {
+			// A natural stream end is already descendant-complete because
+			// finishPowermetricsProcess owns StopGroup. Disable the independent
+			// cancellation watcher before this command can be forgotten.
+			stopTermination()
+		}
+		<-terminationDone
 		stderrState := <-stderrDone
 		if ctx.Err() != nil {
 			return
@@ -141,15 +156,60 @@ func (p *PowermetricsCollector) run(
 			)
 		}
 
-		if samples > 0 {
+		candidateIndex = nextPowermetricsCandidateIndex(candidateIndex, candidateValid)
+		if candidateValid {
 			backoff = time.Second
-			candidateIndex = 0
 		} else {
-			candidateIndex++
 			backoff = minDuration(backoff*2, 30*time.Second)
 		}
 		sleepContext(ctx, backoff)
 	}
+}
+
+// watchPowermetricsCancellation owns escalation signals but never Wait. The
+// stream goroutine remains the command's sole Wait owner. This independent path
+// is required because a descendant can retain stdout after ignoring SIGTERM,
+// preventing the synchronous frame reader from reaching its normal cleanup.
+func watchPowermetricsCancellation(
+	ctx context.Context,
+	cmd *exec.Cmd,
+	grace time.Duration,
+) (stop func(), done <-chan struct{}) {
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	var stopOnce sync.Once
+	go func() {
+		defer close(doneCh)
+		select {
+		case <-ctx.Done():
+			execx.TerminateProcessGroups([]*exec.Cmd{cmd}, grace)
+		case <-stopCh:
+		}
+	}()
+	return func() {
+		stopOnce.Do(func() { close(stopCh) })
+	}, doneCh
+}
+
+func nextPowermetricsCandidateIndex(current int, candidateValid bool) int {
+	if candidateValid {
+		return 0
+	}
+	return current + 1
+}
+
+func finishPowermetricsProcess(
+	ctx context.Context,
+	cmd *exec.Cmd,
+	streamEnded bool,
+) error {
+	if streamEnded {
+		// A terminated stdout stream cannot produce another frame. Stop the
+		// complete owned process group before waiting so a child that closed its
+		// pipe but kept running cannot wedge collector restart indefinitely.
+		return execx.StopGroup(cmd, powermetricsStopGrace)
+	}
+	return cmd.Wait()
 }
 
 func readNULFrame(reader *bufio.Reader, max int) ([]byte, error) {
@@ -206,25 +266,54 @@ func (p *PowermetricsCollector) commandCandidates() [][]string {
 
 // ParsePowermetrics converts a plist dictionary into stable models.
 func ParsePowermetrics(root map[string]any) PowermetricsSnapshot {
-	snapshot := PowermetricsSnapshot{Timestamp: time.Now(), Status: "ok"}
-	elapsedNS := asFloat(direct(root, "elapsed_ns"))
-	elapsedS := elapsedNS / 1e9
-	if elapsedS <= 0 {
-		elapsedS = 1
+	snapshot := PowermetricsSnapshot{Timestamp: time.Now(), Status: "invalid"}
+	elapsedNS, elapsedValid := finiteNonnegativeDirect(root, "elapsed_ns")
+	elapsedValid = elapsedValid && elapsedNS > 0
+	elapsedS := 1.0
+	if elapsedValid {
+		elapsedS = elapsedNS / 1e9
 	}
 
 	processor := asMap(direct(root, "processor"))
 	if processor == nil {
 		processor = root
 	}
-	snapshot.Components.CPUWatts = componentPower(processor, elapsedS, "cpu_power", "cpu_energy")
-	snapshot.Components.GPUWatts = componentPower(processor, elapsedS, "gpu_power", "gpu_energy")
-	snapshot.Components.ANEWatts = componentPower(processor, elapsedS, "ane_power", "ane_energy")
-	snapshot.Components.DRAMWatts = componentPower(processor, elapsedS, "dram_power", "dram_energy")
-	snapshot.Components.PackageWatts = componentPower(processor, elapsedS, "package_power", "package_energy")
-	if snapshot.Components.PackageWatts == 0 {
+
+	cpu, cpuPresent, cpuValid := componentPowerValue(
+		processor, elapsedS, elapsedValid, "cpu_power", "cpu_energy",
+	)
+	gpu, gpuPresent, gpuValid := componentPowerValue(
+		processor, elapsedS, elapsedValid, "gpu_power", "gpu_energy",
+	)
+	ane, anePresent, aneValid := componentPowerValue(
+		processor, elapsedS, elapsedValid, "ane_power", "ane_energy",
+	)
+	dram, dramPresent, dramValid := componentPowerValue(
+		processor, elapsedS, elapsedValid, "dram_power", "dram_energy",
+	)
+	packagePower, packagePresent, packageValid := componentPowerValue(
+		processor, elapsedS, elapsedValid, "package_power", "package_energy",
+	)
+
+	snapshot.Components.CPUWatts = cpu
+	snapshot.Components.GPUWatts = gpu
+	snapshot.Components.ANEWatts = ane
+	snapshot.Components.DRAMWatts = dram
+	snapshot.Components.PackageWatts = packagePower
+	validSchema := cpuPresent && cpuValid && gpuPresent && gpuValid &&
+		(!anePresent || aneValid) && (!dramPresent || dramValid) &&
+		(!packagePresent || packageValid)
+
+	if !packagePresent {
 		// Apple Silicon commonly reports the package subtotal as combined_power.
-		snapshot.Components.PackageWatts = componentPower(processor, elapsedS, "combined_power", "combined_energy")
+		combined, combinedPresent, combinedValid := componentPowerValue(
+			processor, elapsedS, elapsedValid, "combined_power", "combined_energy",
+		)
+		if combinedPresent {
+			snapshot.Components.PackageWatts = combined
+			validSchema = validSchema && combinedValid
+			packagePresent = true
+		}
 	}
 	snapshot.Components.GPUMHz = frequencyMHzFromMap(
 		processor,
@@ -255,9 +344,16 @@ func ParsePowermetrics(root map[string]any) PowermetricsSnapshot {
 				active = math.Max(0, math.Min(100, (1-idleNS/elapsedNS)*100))
 			}
 		}
-		power := nonnegativeFinite(direct(clusterMap, "power_w"))
-		if power == 0 {
-			power = powermetricsMilliwatts(direct(clusterMap, "power"))
+		power := 0.0
+		if raw, present := directPresent(clusterMap, "power_w"); present {
+			var valid bool
+			power, valid = finiteNonnegative(raw)
+			validSchema = validSchema && valid
+		} else if raw, present := directPresent(clusterMap, "power"); present {
+			var valid bool
+			power, valid = finiteNonnegative(raw)
+			power /= 1000
+			validSchema = validSchema && valid
 		}
 		snapshot.Components.Clusters = append(
 			snapshot.Components.Clusters,
@@ -277,7 +373,7 @@ func ParsePowermetrics(root map[string]any) PowermetricsSnapshot {
 		snapshot.Components.CPUEstimateMHz = weightedFrequency / activeWeight
 		snapshot.Components.CPUEstimateSource = "residency-weighted cluster frequency"
 	}
-	if snapshot.Components.PackageWatts == 0 {
+	if !packagePresent {
 		snapshot.Components.PackageWatts = snapshot.Components.CPUWatts +
 			snapshot.Components.GPUWatts +
 			snapshot.Components.ANEWatts +
@@ -295,6 +391,9 @@ func ParsePowermetrics(root map[string]any) PowermetricsSnapshot {
 	// Parse tasks when ParsePowermetrics is used for an offline/full plist. The
 	// continuous collector intentionally requests no tasks.
 	snapshot.Processes = parseActivities(root, elapsedS)
+	if validSchema {
+		snapshot.Status = "ok"
+	}
 	return snapshot
 }
 
@@ -367,7 +466,10 @@ func CollectTasksOnce(ctx context.Context) ([]model.ProcessActivity, error) {
 		return nil, errors.New("powermetrics tasks sampler returned no data")
 	}
 
-	parts := plistx.SplitNUL(result.Stdout)
+	parts, splitErr := plistx.SplitNUL(result.Stdout)
+	if splitErr != nil {
+		return nil, fmt.Errorf("split powermetrics tasks stream: %w", splitErr)
+	}
 	for index := len(parts) - 1; index >= 0; index-- {
 		value, parseErr := plistx.Parse(parts[index])
 		if parseErr != nil {
@@ -577,43 +679,85 @@ func activityWeight(activity model.ProcessActivity) float64 {
 }
 
 func componentPower(root map[string]any, elapsedS float64, powerKey, energyKey string) float64 {
+	value, _, valid := componentPowerValue(
+		root,
+		elapsedS,
+		isFinite(elapsedS) && elapsedS > 0,
+		powerKey,
+		energyKey,
+	)
+	if !valid {
+		return 0
+	}
+	return value
+}
+
+func componentPowerValue(
+	root map[string]any,
+	elapsedS float64,
+	elapsedValid bool,
+	powerKey string,
+	energyKey string,
+) (value float64, present bool, valid bool) {
 	// powermetrics plist uses milliwatts for unqualified *_power fields. Keep
 	// explicit *_power_w support for a future or alternate source that already
 	// reports watts; never infer the unit from magnitude.
-	if value := direct(root, powerKey+"_w"); value != nil {
-		return nonnegativeFinite(value)
+	if raw, ok := directPresent(root, powerKey+"_w"); ok {
+		value, valid = finiteNonnegative(raw)
+		return value, true, valid
 	}
-	if value := direct(root, powerKey); value != nil {
-		return powermetricsMilliwatts(value)
+	if raw, ok := directPresent(root, powerKey); ok {
+		value, valid = finiteNonnegative(raw)
+		return value / 1000, true, valid
 	}
-	if elapsedS <= 0 {
-		return 0
-	}
-	if value := direct(root, energyKey+"_j"); value != nil {
-		return nonnegativeFinite(value) / elapsedS
+	if raw, ok := directPresent(root, energyKey+"_j"); ok {
+		value, valid = finiteNonnegative(raw)
+		if !elapsedValid || !isFinite(elapsedS) || elapsedS <= 0 {
+			return 0, true, false
+		}
+		return value / elapsedS, true, valid
 	}
 	// Unqualified *_energy fields are millijoules. Dividing mJ by seconds
 	// yields mW, so convert to joules before calculating watts.
-	if value := direct(root, energyKey); value != nil {
-		return powermetricsMillijoules(value) / elapsedS
+	if raw, ok := directPresent(root, energyKey); ok {
+		value, valid = finiteNonnegative(raw)
+		if !elapsedValid || !isFinite(elapsedS) || elapsedS <= 0 {
+			return 0, true, false
+		}
+		return value / 1000 / elapsedS, true, valid
 	}
-	return 0
+	return 0, false, false
 }
 
-func powermetricsMilliwatts(value any) float64 {
-	return nonnegativeFinite(value) / 1000
+func directPresent(root map[string]any, wanted string) (any, bool) {
+	if root == nil {
+		return nil, false
+	}
+	if value, ok := root[wanted]; ok {
+		return value, true
+	}
+	for _, key := range sortedMapKeys(root) {
+		if strings.EqualFold(key, wanted) {
+			return root[key], true
+		}
+	}
+	return nil, false
 }
 
-func powermetricsMillijoules(value any) float64 {
-	return nonnegativeFinite(value) / 1000
+func finiteNonnegativeDirect(root map[string]any, key string) (float64, bool) {
+	raw, present := directPresent(root, key)
+	if !present {
+		return 0, false
+	}
+	return finiteNonnegative(raw)
 }
 
-func nonnegativeFinite(value any) float64 {
+func finiteNonnegative(value any) (float64, bool) {
 	n, ok := number(value)
-	if !ok || n <= 0 {
-		return 0
+	if !ok || n < 0 {
+		return 0, false
 	}
-	return n
+	return n, true
 }
 
 func frequencyMHzFromMap(

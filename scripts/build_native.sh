@@ -9,13 +9,26 @@ source "${0:A:h}/lib.sh"
 
 require xattr
 require codesign
+require go
 trap 'exit_status=$?; command=${ZSH_DEBUG_CMD:-unknown-command}; echo "${0:t} failed at line ${LINENO}: ${command}" >&2; exit $exit_status' ZERR
 
-[[ -x bin/macpowerlab ]] || ./scripts/build_macos.sh
 ./scripts/prepare_macos_security.sh
 
+case "$(uname -m)" in
+  arm64)
+    NATIVE_ARCHITECTURE=arm64
+    ;;
+  x86_64)
+    NATIVE_ARCHITECTURE=amd64
+    ;;
+  *)
+    echo "Unsupported macOS architecture: $(uname -m)" >&2
+    exit 1
+    ;;
+esac
+
 echo "Building native CPU, memory, and Metal workloads..."
-./bin/macpowerlab build-native
+GOOS=darwin GOARCH="$NATIVE_ARCHITECTURE" go run ./cmd/macpowerlab build-native
 
 for target in bin/native/cpu_stress bin/native/memory_stress bin/native/gpu_stress; do
   [[ -x "$target" ]] || { echo "Missing native workload: $target" >&2; exit 1; }

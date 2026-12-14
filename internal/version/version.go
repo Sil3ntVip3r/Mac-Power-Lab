@@ -3,6 +3,7 @@ package version
 
 const (
 	Version               = "1.5.0"
+	MinimumMacOS          = "14.0"
 	Commit                = "benchmark-completion-manifest"
 	PowerSampleSchema     = "macpowerlab.power_sample.v1"
 	AppPowerSchema        = "macpowerlab.app_power.v1"

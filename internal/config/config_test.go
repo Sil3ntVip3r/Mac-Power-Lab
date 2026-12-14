@@ -20,6 +20,61 @@ func TestDefaultProcessIntervalIsLowerFrequencyThanSystemSampler(t *testing.T) {
 	}
 }
 
+func TestPrepareSecuresAndVerifiesDataDirectory(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	if err := os.Mkdir(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Default()
+	cfg.DataDir = dataDir
+	if err := cfg.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("prepared data path is not a real directory: %v", info.Mode())
+	}
+	if got := info.Mode().Perm(); got != 0o700 {
+		t.Fatalf("prepared data directory mode=%04o want=0700", got)
+	}
+}
+
+func TestPrepareRejectsSymlinkDataDirectory(t *testing.T) {
+	base := t.TempDir()
+	target := filepath.Join(base, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dataDir := filepath.Join(base, "data")
+	if err := os.Symlink(target, dataDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{
+		dataDir,
+		dataDir + string(filepath.Separator),
+		dataDir + string(filepath.Separator) + ".",
+	} {
+		cfg := Default()
+		cfg.DataDir = path
+		if err := cfg.Prepare(); err == nil || !strings.Contains(err.Error(), "real directory") {
+			t.Fatalf("symlink data-directory %q error=%v", path, err)
+		}
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Fatalf("symlink target permissions changed: %04o", got)
+	}
+}
+
 func TestRejectTooFrequentProcessSampling(t *testing.T) {
 	c := Default()
 	c.Runtime.Profile = ProfileCustom

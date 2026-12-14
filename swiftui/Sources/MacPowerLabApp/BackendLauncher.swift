@@ -1,7 +1,24 @@
 import Foundation
 
+private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 @MainActor
 final class BackendLauncher {
+    private struct BackendStatusIdentity: Decodable {
+        let schema: String
+        let version: String
+    }
+
     enum LaunchError: LocalizedError {
         case backendMissing
         case launcherWriteFailed(String)
@@ -29,6 +46,7 @@ final class BackendLauncher {
 
     private let fileManager = FileManager.default
     private let connectionTimeout: Duration = .seconds(60)
+    private let expectedStatusSchema = "macpowerlab.status.v1"
 
     /// Reuses a live local backend or opens an executable `.command` launcher.
     ///
@@ -40,12 +58,9 @@ final class BackendLauncher {
         let addressFile = support.appendingPathComponent("api.token.address")
 
         if let existing = try? readConnection(tokenFile: tokenFile, addressFile: addressFile),
-           await isHealthy(existing.url) {
+           await isCompatibleBackend(existing) {
             return existing
         }
-
-        try? fileManager.removeItem(at: tokenFile)
-        try? fileManager.removeItem(at: addressFile)
 
         guard let backend = bundledBackend() else {
             throw LaunchError.backendMissing
@@ -86,7 +101,7 @@ final class BackendLauncher {
         let deadline = ContinuousClock.now.advanced(by: connectionTimeout)
         while ContinuousClock.now < deadline {
             if let connection = try? readConnection(tokenFile: tokenFile, addressFile: addressFile),
-               await isHealthy(connection.url) {
+               await isCompatibleBackend(connection) {
                 return connection
             }
             try await Task.sleep(for: .milliseconds(250))
@@ -125,24 +140,71 @@ final class BackendLauncher {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let address = try String(contentsOf: addressFile, encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !token.isEmpty, let url = URL(string: "http://\(address)") else {
+        guard !token.isEmpty, let url = exactLoopbackURL(address) else {
             throw LaunchError.backendTimeout
         }
         return Connection(url: url, token: token)
     }
 
-    private func isHealthy(_ baseURL: URL) async -> Bool {
-        guard let url = URL(string: "/health", relativeTo: baseURL) else {
+    private func exactLoopbackURL(_ address: String) -> URL? {
+        guard !address.isEmpty,
+              let components = URLComponents(string: "http://\(address)"),
+              components.scheme == "http",
+              components.user == nil,
+              components.password == nil,
+              components.path.isEmpty,
+              components.query == nil,
+              components.fragment == nil,
+              let host = components.host,
+              let port = components.port,
+              (1...65_535).contains(port) else {
+            return nil
+        }
+        let normalizedHost = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard normalizedHost == "127.0.0.1" || normalizedHost == "::1" else {
+            return nil
+        }
+        let expectedAddress = normalizedHost == "::1"
+            ? "[::1]:\(port)"
+            : "127.0.0.1:\(port)"
+        guard address == expectedAddress else { return nil }
+        return components.url
+    }
+
+    private func isCompatibleBackend(_ connection: Connection) async -> Bool {
+        guard var components = URLComponents(
+            url: connection.url,
+            resolvingAgainstBaseURL: false
+        ) else {
             return false
         }
+        components.path = "/status"
+        guard let url = components.url else { return false }
         var request = URLRequest(url: url)
         request.timeoutInterval = 1.5
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("Bearer \(connection.token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(
+            configuration: configuration,
+            delegate: NoRedirectSessionDelegate(),
+            delegateQueue: nil
+        )
+        defer { session.invalidateAndCancel() }
         do {
-            let (_, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
+            let (data, response) = try await session.data(for: request)
+            guard let http = response as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  http.url == url,
+                  let identity = try? JSONDecoder().decode(BackendStatusIdentity.self, from: data),
+                  identity.schema == expectedStatusSchema,
+                  !identity.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 return false
             }
-            return (200..<300).contains(http.statusCode)
+            return true
         } catch {
             return false
         }

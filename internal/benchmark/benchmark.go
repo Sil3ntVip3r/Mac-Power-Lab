@@ -17,6 +17,7 @@ import (
 
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/execx"
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/model"
+	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/nativebin"
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/priority"
 	"github.com/Sil3ntVip3r/Mac-Power-Lab/internal/version"
 )
@@ -65,6 +66,7 @@ type controllerDependencies struct {
 	acquireLock    func(string) (func(), error)
 	runWorkload    func(context.Context, string, Phase, Options, priorityReporter) error
 	startSleepLock func(context.Context) (func(), error)
+	cleanupTimeout time.Duration
 	phaseGrace     func(time.Duration) time.Duration
 	now            func() time.Time
 }
@@ -73,6 +75,9 @@ const (
 	minimumPhaseCompletionGrace = 30 * time.Second
 	maximumPhaseCompletionGrace = 2 * time.Minute
 	workloadCleanupTimeout      = 10 * time.Second
+	workloadTerminationGrace    = 3 * time.Second
+	earlyExitTolerance          = 250 * time.Millisecond
+	maxWorkloadLogBytes         = int64(16 << 20)
 )
 
 func phaseCompletionGrace(duration time.Duration) time.Duration {
@@ -89,7 +94,7 @@ func phaseCompletionGrace(duration time.Duration) time.Duration {
 
 func defaultControllerDependencies() controllerDependencies {
 	return controllerDependencies{
-		buildNative: BuildNative,
+		buildNative: EnsureNative,
 		acquireLock: acquireLock,
 		runWorkload: runWorkload,
 		phaseGrace:  phaseCompletionGrace,
@@ -119,6 +124,9 @@ func New(manager Monitor) *Controller {
 }
 
 func newController(manager Monitor, deps controllerDependencies) *Controller {
+	if deps.cleanupTimeout <= 0 {
+		deps.cleanupTimeout = workloadCleanupTimeout
+	}
 	if deps.phaseGrace == nil {
 		deps.phaseGrace = phaseCompletionGrace
 	}
@@ -166,7 +174,7 @@ func ACPlan() Plan {
 }
 
 func ExtremePlan(d time.Duration) Plan {
-	if d <= 0 {
+	if d == 0 {
 		d = 15 * time.Minute
 	}
 	return Plan{
@@ -191,16 +199,11 @@ func (c *Controller) Run(ctx context.Context, plan Plan, opts Options) (runErr e
 	if c.manager == nil {
 		return errors.New("benchmark requires a running monitor")
 	}
-	if strings.TrimSpace(plan.Name) == "" {
-		return errors.New("benchmark plan name is required")
+	if err := ValidatePlan(plan, opts); err != nil {
+		return err
 	}
-	if len(plan.Phases) == 0 {
-		return errors.New("benchmark plan has no phases")
-	}
-	for index, phase := range plan.Phases {
-		if err := validatePhase(phase); err != nil {
-			return fmt.Errorf("validate phase %d (%s): %w", index+1, phase.Name, err)
-		}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if !c.runMu.TryLock() {
 		return errors.New("benchmark controller already running")
@@ -270,6 +273,9 @@ func (c *Controller) Run(ctx context.Context, plan Plan, opts Options) (runErr e
 	defer releaseSleepLock()
 
 	for index, originalPhase := range plan.Phases {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := c.manager.FlushPending(); err != nil {
 			return fmt.Errorf("flush samples before benchmark phase %d: %w", index+1, err)
 		}
@@ -284,6 +290,9 @@ func (c *Controller) Run(ctx context.Context, plan Plan, opts Options) (runErr e
 		commands, commandErr := workloadCommands(phase, opts)
 		if commandErr != nil {
 			return commandErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		started := c.deps.now()
 		testRun := model.TestRun{
@@ -370,6 +379,9 @@ func (c *Controller) runPhase(
 	phase Phase,
 	opts Options,
 ) (*model.BenchmarkPriorityObservation, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	phaseCtx, cancel := context.WithTimeout(ctx, phase.Duration+c.deps.phaseGrace(phase.Duration))
 	defer cancel()
 	started := c.deps.now()
@@ -435,6 +447,17 @@ func (c *Controller) runPhase(
 			}
 		}
 	}
+	finish := func(err error) (*model.BenchmarkPriorityObservation, error) {
+		drainPriority()
+		if ctx.Err() != nil {
+			err = errors.Join(ctx.Err(), err)
+			if cause := context.Cause(ctx); !errors.Is(err, cause) {
+				err = errors.Join(err, cause)
+			}
+		}
+		return clonePriorityPointer(observed), err
+	}
+
 	for {
 		select {
 		case value := <-priorityUpdates:
@@ -442,28 +465,25 @@ func (c *Controller) runPhase(
 			observed = &copyValue
 			updateProgress(time.Now())
 		case err := <-done:
-			drainPriority()
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				err = errors.Join(ctxErr, err)
-			}
-			return clonePriorityPointer(observed), err
+			return finish(err)
 		case <-phaseCtx.Done():
-			// Wait for workload cleanup. runCommands records whether the phase
-			// context ended before all child Wait calls completed. This accepts
-			// natural exits that beat the deadline while preserving deadline-driven
-			// graceful exits and explicit parent cancellation.
+			// Only the worker can establish completion of its Wait, group
+			// cancellation and log cleanup. A slow finalizer may follow a
+			// natural exit, so the phase deadline alone cannot classify it.
+			timer := time.NewTimer(c.deps.cleanupTimeout)
+			defer timer.Stop()
 			select {
 			case err := <-done:
-				drainPriority()
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					err = errors.Join(ctxErr, err)
+				return finish(err)
+			case <-timer.C:
+				p := c.Progress()
+				p.Error = "workload cleanup exceeded waiting deadline; still waiting"
+				c.set(p)
+				err := <-done
+				if err != nil || ctx.Err() != nil {
+					err = errors.Join(err, errors.New("workload cleanup exceeded waiting deadline"))
 				}
-				return clonePriorityPointer(observed), err
-			case <-time.After(workloadCleanupTimeout):
-				return clonePriorityPointer(observed), fmt.Errorf(
-					"workload cleanup timed out: %w",
-					phaseCtx.Err(),
-				)
+				return finish(err)
 			}
 		case now := <-ticker.C:
 			updateProgress(now)
@@ -485,17 +505,40 @@ func clonePriorityPointer(value *model.BenchmarkPriorityObservation) *model.Benc
 	return &copyValue
 }
 
-func validatePhase(p Phase) error {
+// MaxMemoryMB is an argument limit in MiB, independent of installed RAM.
+const MaxMemoryMB = 262144
+
+// ValidatePlan checks every phase and its effective arguments without starting work.
+func ValidatePlan(plan Plan, opts Options) error {
+	if strings.TrimSpace(plan.Name) == "" {
+		return errors.New("benchmark plan name is required")
+	}
+	if len(plan.Phases) == 0 {
+		return errors.New("benchmark plan has no phases")
+	}
+	for index, phase := range plan.Phases {
+		if err := validatePhase(phase, opts); err != nil {
+			return fmt.Errorf("validate phase %d (%s): %w", index+1, phase.Name, err)
+		}
+	}
+	return nil
+}
+
+func validGPUProfile(profile string) bool {
+	return profile == "normal" || profile == "high" || profile == "extreme"
+}
+
+func validatePhase(p Phase, opts Options) error {
 	if strings.TrimSpace(p.Name) == "" {
 		return errors.New("phase name is required")
 	}
 	if p.Duration < time.Second || p.Duration > 24*time.Hour {
 		return fmt.Errorf("invalid phase duration: %s", p.Duration)
 	}
-	if p.MemoryMB < 0 || p.MemoryMB > 262144 {
-		return fmt.Errorf("invalid phase memory allocation: %d MB", p.MemoryMB)
+	if p.MemoryMB < 0 || p.MemoryMB > MaxMemoryMB {
+		return fmt.Errorf("invalid phase memory allocation: %d MiB", p.MemoryMB)
 	}
-	if p.Profile != "" && p.Profile != "normal" && p.Profile != "high" && p.Profile != "extreme" {
+	if p.Profile != "" && !validGPUProfile(p.Profile) {
 		return fmt.Errorf("unsupported GPU profile %q", p.Profile)
 	}
 
@@ -523,7 +566,8 @@ func validatePhase(p Phase) error {
 	if p.Kind == "idle" && len(p.Components) > 0 {
 		return errors.New("idle phase cannot define workload components")
 	}
-	return nil
+	_, err := workloadCommands(p, opts)
+	return err
 }
 
 func runWorkload(
@@ -556,6 +600,7 @@ func runWorkload(
 		phase.RunID,
 		phase.Name,
 		commands,
+		phase.Duration,
 		opts.ProcessNice,
 		reportPriority,
 	)
@@ -569,9 +614,9 @@ func workloadCommands(phase Phase, opts Options) ([][]string, error) {
 	if bin == "" {
 		bin = "bin/native"
 	}
-	seconds := strconv.Itoa(maxInt(1, int(phase.Duration.Seconds())))
+	seconds := strconv.FormatFloat(phase.Duration.Seconds(), 'f', -1, 64)
 	memory := phase.MemoryMB
-	if memory <= 0 {
+	if memory == 0 {
 		memory = opts.MemoryMB
 	}
 	profile := phase.Profile
@@ -605,8 +650,14 @@ func workloadCommands(phase Phase, opts Options) ([][]string, error) {
 		case "cpu":
 			commands = append(commands, []string{filepath.Join(bin, "cpu_stress"), seconds})
 		case "gpu":
+			if !validGPUProfile(profile) {
+				return nil, fmt.Errorf("unsupported GPU profile %q", profile)
+			}
 			commands = append(commands, []string{filepath.Join(bin, "gpu_stress"), seconds, profile})
 		case "memory":
+			if memory != 0 && (memory < 128 || memory > MaxMemoryMB) {
+				return nil, fmt.Errorf("memory allocation must be zero or 128–%d MiB", MaxMemoryMB)
+			}
 			args := []string{filepath.Join(bin, "memory_stress"), seconds}
 			if memory > 0 {
 				args = append(args, strconv.Itoa(memory))
@@ -633,37 +684,166 @@ func cloneCommands(commands [][]string) [][]string {
 	return copyValue
 }
 
-type lockedWriter struct {
-	mu sync.Mutex
-	w  io.Writer
+type workloadOutputLimitError struct {
+	Label string
+	Limit int64
 }
 
-func (w *lockedWriter) Write(value []byte) (int, error) {
+func (e *workloadOutputLimitError) Error() string {
+	return fmt.Sprintf(
+		"workload %s output exceeded %d bytes and was truncated",
+		e.Label,
+		e.Limit,
+	)
+}
+
+type cappedLogWriter struct {
+	mu        sync.Mutex
+	w         io.Writer
+	limit     int64
+	written   int64
+	truncated bool
+	err       error
+}
+
+func newCappedLogWriter(writer io.Writer, limit int64) *cappedLogWriter {
+	return &cappedLogWriter{w: writer, limit: limit}
+}
+
+// Write retains a bounded prefix but always reports the complete input as
+// consumed. This keeps stdout and stderr draining after the cap or a log write
+// failure so a noisy workload cannot block on a full pipe.
+func (w *cappedLogWriter) Write(value []byte) (int, error) {
+	original := len(value)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.w.Write(value)
+	if original == 0 || w.err != nil {
+		return original, nil
+	}
+	remaining := w.limit - w.written
+	if remaining <= 0 {
+		w.truncated = true
+		return original, nil
+	}
+	retained := original
+	if int64(retained) > remaining {
+		retained = int(remaining)
+		w.truncated = true
+	}
+	written, err := w.w.Write(value[:retained])
+	w.written += int64(written)
+	switch {
+	case err != nil:
+		w.err = err
+	case written != retained:
+		w.err = io.ErrShortWrite
+	}
+	return original, nil
+}
+
+func (w *cappedLogWriter) state() (written int64, truncated bool, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.written, w.truncated, w.err
 }
 
 type workloadProcess struct {
-	label string
-	cmd   *exec.Cmd
-	log   *os.File
-	copy  sync.WaitGroup
-	err   chan error
+	label     string
+	cmd       *exec.Cmd
+	log       *os.File
+	writer    *cappedLogWriter
+	startedAt time.Time
+	copy      sync.WaitGroup
+	err       chan error
 }
+
+type workloadWaitResult struct {
+	label           string
+	err             error
+	elapsed         time.Duration
+	contextEnded    bool
+	runContextEnded bool
+}
+
+type workloadStarter func(
+	context.Context,
+	int,
+	string,
+	...string,
+) (*exec.Cmd, io.ReadCloser, io.ReadCloser, time.Time, error)
 
 func runCommands(
 	ctx context.Context,
 	sessionDir, runID, name string,
 	commands [][]string,
+	expectedDuration time.Duration,
 	processNice int,
 	reportPriority priorityReporter,
 ) error {
+	return runCommandsWithLifecycle(
+		ctx,
+		sessionDir,
+		runID,
+		name,
+		commands,
+		expectedDuration,
+		processNice,
+		reportPriority,
+		priority.StartNormalizedAt,
+		workloadTerminationGrace,
+	)
+}
+
+func runCommandsWithLifecycle(
+	ctx context.Context,
+	sessionDir, runID, name string,
+	commands [][]string,
+	expectedDuration time.Duration,
+	processNice int,
+	reportPriority priorityReporter,
+	start workloadStarter,
+	terminationGrace time.Duration,
+) error {
+	return runCommandsWithLifecycleAndLogLimit(
+		ctx,
+		sessionDir,
+		runID,
+		name,
+		commands,
+		expectedDuration,
+		processNice,
+		reportPriority,
+		start,
+		terminationGrace,
+		maxWorkloadLogBytes,
+	)
+}
+
+func runCommandsWithLifecycleAndLogLimit(
+	ctx context.Context,
+	sessionDir, runID, name string,
+	commands [][]string,
+	expectedDuration time.Duration,
+	processNice int,
+	reportPriority priorityReporter,
+	start workloadStarter,
+	terminationGrace time.Duration,
+	logLimit int64,
+) error {
+	if ctx == nil {
+		return errors.New("workload context must not be nil")
+	}
 	if len(commands) == 0 {
 		return errors.New("no workload commands")
 	}
 	if strings.TrimSpace(runID) == "" {
 		return errors.New("workload run ID is required")
+	}
+	if expectedDuration <= 0 {
+		return errors.New("workload expected duration must be positive")
+	}
+	if logLimit <= 0 {
+		return errors.New("workload log limit must be positive")
 	}
 	logDir := filepath.Join(sessionDir, "workloads", stringsMap(runID))
 	if err := os.MkdirAll(logDir, 0o700); err != nil {
@@ -673,20 +853,29 @@ func runCommands(
 	defer cancel()
 
 	processes := make([]*workloadProcess, 0, len(commands))
+	waits := make(chan workloadWaitResult, len(commands))
+	terminateStarted := func() {
+		started := make([]*exec.Cmd, 0, len(processes))
+		for _, process := range processes {
+			started = append(started, process.cmd)
+		}
+		execx.TerminateProcessGroups(started, terminationGrace)
+	}
 	cleanupStarted := func() error {
 		cancel()
+		terminateStarted()
 		var cleanupErr error
+		for range processes {
+			waited := <-waits
+			if shouldRecordWorkloadWait(waited.err, waited.runContextEnded) {
+				cleanupErr = errors.Join(
+					cleanupErr,
+					fmt.Errorf("stop %s: %w", waited.label, waited.err),
+				)
+			}
+		}
 		for _, process := range processes {
-			if stopErr := execx.StopGroup(process.cmd, 3*time.Second); stopErr != nil {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("stop %s: %w", process.label, stopErr))
-			}
-			process.copy.Wait()
-			if syncErr := process.log.Sync(); syncErr != nil {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("sync %s log: %w", process.label, syncErr))
-			}
-			if closeErr := process.log.Close(); closeErr != nil {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("close %s log: %w", process.label, closeErr))
-			}
+			cleanupErr = errors.Join(cleanupErr, finalizeWorkloadLog(process))
 		}
 		return cleanupErr
 	}
@@ -707,7 +896,7 @@ func runCommands(
 				cleanupStarted(),
 			)
 		}
-		cmd, stdout, stderr, err := priority.StartNormalized(
+		cmd, stdout, stderr, startedAt, err := start(
 			runCtx,
 			processNice,
 			args[0],
@@ -722,46 +911,48 @@ func runCommands(
 			)
 		}
 		process := &workloadProcess{
-			label: fmt.Sprintf("%s[%d]", filepath.Base(args[0]), index+1),
-			cmd:   cmd,
-			log:   logFile,
-			err:   make(chan error, 3),
+			label:     fmt.Sprintf("%s[%d]", filepath.Base(args[0]), index+1),
+			cmd:       cmd,
+			log:       logFile,
+			writer:    newCappedLogWriter(logFile, logLimit),
+			startedAt: startedAt,
+			err:       make(chan error, 2),
 		}
-		writer := &lockedWriter{w: logFile}
 		process.copy.Add(2)
 		go func() {
 			defer process.copy.Done()
-			_, copyErr := io.Copy(writer, stdout)
+			_, copyErr := io.Copy(process.writer, stdout)
 			process.err <- copyErr
 		}()
 		go func() {
 			defer process.copy.Done()
-			_, copyErr := io.Copy(writer, stderr)
+			_, copyErr := io.Copy(process.writer, stderr)
 			process.err <- copyErr
 		}()
 		processes = append(processes, process)
-	}
-	if reportPriority != nil {
-		reportPriority(capturePriorityObservation(processNice, processes))
-	}
-
-	type waitResult struct {
-		label           string
-		err             error
-		contextEnded    bool
-		runContextEnded bool
-	}
-	waits := make(chan waitResult, len(processes))
-	for _, process := range processes {
 		go func(process *workloadProcess) {
 			waitErr := process.cmd.Wait()
-			waits <- waitResult{
+			waits <- workloadWaitResult{
 				label:           process.label,
 				err:             waitErr,
+				elapsed:         time.Since(process.startedAt),
 				contextEnded:    ctx.Err() != nil,
 				runContextEnded: runCtx.Err() != nil,
 			}
 		}(process)
+	}
+	shutdownStop := make(chan struct{})
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		select {
+		case <-runCtx.Done():
+			terminateStarted()
+		case <-shutdownStop:
+		}
+	}()
+	if reportPriority != nil {
+		reportPriority(capturePriorityObservation(processNice, processes))
 	}
 
 	var result error
@@ -772,24 +963,83 @@ func runCommands(
 		if shouldRecordWorkloadWait(waited.err, waited.runContextEnded) {
 			result = errors.Join(result, fmt.Errorf("workload %s: %w", waited.label, waited.err))
 			cancel()
+		} else if workloadExitedTooEarly(
+			waited.err,
+			waited.contextEnded,
+			waited.runContextEnded,
+			waited.elapsed,
+			expectedDuration,
+		) {
+			result = errors.Join(
+				result,
+				fmt.Errorf(
+					"workload %s exited successfully after %s; expected at least %s",
+					waited.label,
+					waited.elapsed.Round(time.Millisecond),
+					(expectedDuration-earlyExitTolerance).Round(time.Millisecond),
+				),
+			)
+			cancel()
 		}
 	}
+	if runCtx.Err() == nil {
+		close(shutdownStop)
+	}
+	<-shutdownDone
 	for _, process := range processes {
-		process.copy.Wait()
-		close(process.err)
-		for copyErr := range process.err {
-			if copyErr != nil && !errors.Is(copyErr, os.ErrClosed) {
-				result = errors.Join(result, fmt.Errorf("copy %s output: %w", process.label, copyErr))
-			}
-		}
-		if syncErr := process.log.Sync(); syncErr != nil {
-			result = errors.Join(result, fmt.Errorf("sync %s log: %w", process.label, syncErr))
-		}
-		if closeErr := process.log.Close(); closeErr != nil {
-			result = errors.Join(result, fmt.Errorf("close %s log: %w", process.label, closeErr))
-		}
+		result = errors.Join(result, finalizeWorkloadLog(process))
 	}
 	return finalizeWorkloadResult(ctx.Err(), contextEndedBeforeAllExited, result)
+}
+
+func finalizeWorkloadLog(process *workloadProcess) error {
+	process.copy.Wait()
+	close(process.err)
+	var result error
+	for copyErr := range process.err {
+		if copyErr != nil && !errors.Is(copyErr, os.ErrClosed) {
+			result = errors.Join(result, fmt.Errorf("copy %s output: %w", process.label, copyErr))
+		}
+	}
+	_, truncated, writeErr := process.writer.state()
+	if writeErr != nil {
+		result = errors.Join(result, fmt.Errorf("write %s log: %w", process.label, writeErr))
+	}
+	if truncated {
+		marker := workloadTruncationMarker(process.writer.limit)
+		if _, err := io.WriteString(process.log, marker); err != nil {
+			result = errors.Join(result, fmt.Errorf("write %s truncation marker: %w", process.label, err))
+		}
+		result = errors.Join(result, &workloadOutputLimitError{
+			Label: process.label,
+			Limit: process.writer.limit,
+		})
+	}
+	if syncErr := process.log.Sync(); syncErr != nil {
+		result = errors.Join(result, fmt.Errorf("sync %s log: %w", process.label, syncErr))
+	}
+	if closeErr := process.log.Close(); closeErr != nil {
+		result = errors.Join(result, fmt.Errorf("close %s log: %w", process.label, closeErr))
+	}
+	return result
+}
+
+func workloadTruncationMarker(limit int64) string {
+	return fmt.Sprintf(
+		"\n[MacPowerLab: workload output truncated after %d bytes; remaining stdout/stderr discarded]\n",
+		limit,
+	)
+}
+
+func workloadExitedTooEarly(
+	waitErr error,
+	contextEnded, runContextEnded bool,
+	elapsed, expected time.Duration,
+) bool {
+	if waitErr != nil || contextEnded || runContextEnded || expected <= earlyExitTolerance {
+		return false
+	}
+	return elapsed < expected-earlyExitTolerance
 }
 
 func shouldRecordWorkloadWait(waitErr error, runContextEnded bool) bool {
@@ -847,10 +1097,64 @@ func capturePriorityObservation(
 	return observation
 }
 
-// BuildNative compiles deterministic CPU/memory/Metal workloads on macOS.
+var nativeWorkloadNames = []string{"cpu_stress", "memory_stress", "gpu_stress"}
+
+type nativePublication struct {
+	temporary string
+	target    string
+	backup    string
+	newInfo   os.FileInfo
+	oldInfo   os.FileInfo
+	backedUp  bool
+	published bool
+}
+
+// EnsureNative accepts validated prebuilt workloads or compiles a missing set.
+// It never overwrites an existing set because signed app bundles ship their
+// workloads inside immutable resources.
+func EnsureNative(ctx context.Context, nativeDir, binDir string) error {
+	nativeDir, binDir, err := nativeBuildPaths(ctx, nativeDir, binDir)
+	if err != nil {
+		return err
+	}
+	prebuilt := false
+	for _, name := range nativeWorkloadNames {
+		_, err := os.Lstat(filepath.Join(binDir, name))
+		switch {
+		case err == nil:
+			prebuilt = true
+		case errors.Is(err, os.ErrNotExist):
+		default:
+			return fmt.Errorf("inspect native workload %q: %w", name, err)
+		}
+	}
+	if prebuilt {
+		if err := validateNativeWorkloads(binDir); err != nil {
+			return fmt.Errorf("invalid prebuilt native workloads; run macpowerlab build-native to replace them: %w", err)
+		}
+		return nil
+	}
+	return compileNative(ctx, nativeDir, binDir)
+}
+
+// BuildNative force-compiles deterministic CPU/memory/Metal workloads on macOS.
 func BuildNative(ctx context.Context, nativeDir, binDir string) error {
+	nativeDir, binDir, err := nativeBuildPaths(ctx, nativeDir, binDir)
+	if err != nil {
+		return err
+	}
+	return compileNative(ctx, nativeDir, binDir)
+}
+
+func nativeBuildPaths(ctx context.Context, nativeDir, binDir string) (string, string, error) {
+	if ctx == nil {
+		return "", "", errors.New("native build context must not be nil")
+	}
 	if runtime.GOOS != "darwin" {
-		return errors.New("native benchmark workloads must be built on macOS")
+		return "", "", errors.New("native benchmark workloads must be built on macOS")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", "", err
 	}
 	if nativeDir == "" {
 		nativeDir = "native"
@@ -858,31 +1162,179 @@ func BuildNative(ctx context.Context, nativeDir, binDir string) error {
 	if binDir == "" {
 		binDir = "bin/native"
 	}
+	return nativeDir, binDir, nil
+}
 
-	// Signed SwiftUI bundles ship prebuilt workloads. Recompiling into
-	// Contents/Resources would mutate the signed bundle.
-	prebuilt := true
-	for _, name := range []string{"cpu_stress", "memory_stress", "gpu_stress"} {
-		info, err := os.Stat(filepath.Join(binDir, name))
-		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
-			prebuilt = false
-			break
-		}
-	}
-	if prebuilt {
-		return nil
-	}
-
+func compileNative(ctx context.Context, nativeDir, binDir string) (retErr error) {
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		return err
+		return fmt.Errorf("create native output directory: %w", err)
 	}
-	jobs := [][]string{{"/usr/bin/clang", "-O3", "-pthread", filepath.Join(nativeDir, "cpu_stress.c"), "-lm", "-o", filepath.Join(binDir, "cpu_stress")}, {"/usr/bin/clang", "-O3", filepath.Join(nativeDir, "memory_stress.c"), "-o", filepath.Join(binDir, "memory_stress")}, {"/usr/bin/clang", "-O3", "-fobjc-arc", "-framework", "Foundation", "-framework", "Metal", filepath.Join(nativeDir, "gpu_stress.m"), "-o", filepath.Join(binDir, "gpu_stress")}}
+	binInfo, err := os.Lstat(binDir)
+	if err != nil {
+		return fmt.Errorf("inspect native output directory: %w", err)
+	}
+	if !binInfo.IsDir() || binInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("native output path is not a physical directory")
+	}
+	parent := filepath.Dir(binDir)
+	release, err := acquireLock(filepath.Join(parent, "."+filepath.Base(binDir)+".build.lock"))
+	if err != nil {
+		return fmt.Errorf("acquire native build lock: %w", err)
+	}
+	defer release()
+
+	stagingDir, err := os.MkdirTemp(parent, "."+filepath.Base(binDir)+"-build-*")
+	if err != nil {
+		return fmt.Errorf("create native build staging directory: %w", err)
+	}
+	defer func() { retErr = errors.Join(retErr, os.RemoveAll(stagingDir)) }()
+
+	deploymentTarget := "-mmacosx-version-min=" + version.MinimumMacOS
+	jobs := [][]string{
+		{"/usr/bin/clang", "-O3", deploymentTarget, "-pthread", filepath.Join(nativeDir, "cpu_stress.c"), "-lm", "-o", filepath.Join(stagingDir, "cpu_stress")},
+		{"/usr/bin/clang", "-O3", deploymentTarget, filepath.Join(nativeDir, "memory_stress.c"), "-o", filepath.Join(stagingDir, "memory_stress")},
+		{"/usr/bin/clang", "-O3", deploymentTarget, "-fobjc-arc", "-framework", "Foundation", "-framework", "Metal", filepath.Join(nativeDir, "gpu_stress.m"), "-o", filepath.Join(stagingDir, "gpu_stress")},
+	}
 	for _, j := range jobs {
 		c, cancel := context.WithTimeout(ctx, 2*time.Minute)
 		_, err := execx.Run(c, 8<<20, j[0], j[1:]...)
 		cancel()
 		if err != nil {
+			return fmt.Errorf("compile native workload %s: %w", filepath.Base(j[len(j)-1]), err)
+		}
+	}
+	if err := validateNativeWorkloads(stagingDir); err != nil {
+		return fmt.Errorf("validate compiled native workloads: %w", err)
+	}
+	if err := publishNativeWorkloads(binDir, stagingDir, binInfo, os.Rename); err != nil {
+		return fmt.Errorf("publish compiled native workloads: %w", err)
+	}
+	return nil
+}
+
+func publishNativeWorkloads(
+	binDir, stagingDir string,
+	binInfo os.FileInfo,
+	rename func(string, string) error,
+) error {
+	currentDir, err := os.Lstat(binDir)
+	if err != nil || !currentDir.IsDir() || currentDir.Mode()&os.ModeSymlink != 0 || !os.SameFile(currentDir, binInfo) {
+		return errors.Join(err, errors.New("native output directory changed during build"))
+	}
+	files := make([]nativePublication, len(nativeWorkloadNames))
+	for index, name := range nativeWorkloadNames {
+		file := &files[index]
+		file.temporary = filepath.Join(stagingDir, name)
+		file.target = filepath.Join(binDir, name)
+		file.newInfo, err = os.Lstat(file.temporary)
+		if err != nil || !file.newInfo.Mode().IsRegular() || file.newInfo.Mode()&os.ModeSymlink != 0 {
+			return errors.Join(err, fmt.Errorf("temporary native workload %q is unsafe", name))
+		}
+		file.oldInfo, err = os.Lstat(file.target)
+		if errors.Is(err, os.ErrNotExist) {
+			file.oldInfo, err = nil, nil
+		}
+		if err != nil || file.oldInfo != nil && (!file.oldInfo.Mode().IsRegular() || file.oldInfo.Mode()&os.ModeSymlink != 0) {
+			return errors.Join(err, fmt.Errorf("existing native workload %q is unsafe", name))
+		}
+	}
+
+	backupDir, err := os.MkdirTemp(filepath.Dir(binDir), "."+filepath.Base(binDir)+"-backup-*")
+	if err != nil {
+		return fmt.Errorf("create native workload backup directory: %w", err)
+	}
+	rollback := func(cause error) error {
+		var rollbackErr error
+		for index := len(files) - 1; index >= 0; index-- {
+			file := &files[index]
+			if !file.published {
+				continue
+			}
+			current, statErr := os.Lstat(file.target)
+			if statErr != nil || !current.Mode().IsRegular() || !os.SameFile(current, file.newInfo) {
+				rollbackErr = errors.Join(rollbackErr, statErr, fmt.Errorf("cannot safely withdraw native workload %q", filepath.Base(file.target)))
+				continue
+			}
+			rollbackErr = errors.Join(rollbackErr, os.Remove(file.target))
+		}
+		for index := range files {
+			file := &files[index]
+			if !file.backedUp {
+				continue
+			}
+			if _, statErr := os.Lstat(file.target); !errors.Is(statErr, os.ErrNotExist) {
+				rollbackErr = errors.Join(rollbackErr, statErr, fmt.Errorf("cannot safely restore native workload %q", filepath.Base(file.target)))
+				continue
+			}
+			rollbackErr = errors.Join(rollbackErr, rename(file.backup, file.target))
+		}
+		if rollbackErr == nil {
+			rollbackErr = os.Remove(backupDir)
+		} else {
+			rollbackErr = errors.Join(rollbackErr, fmt.Errorf("native workload backups retained in %q", backupDir))
+		}
+		return errors.Join(cause, rollbackErr)
+	}
+
+	for index := range files {
+		file := &files[index]
+		if file.oldInfo == nil {
+			if _, statErr := os.Lstat(file.target); !errors.Is(statErr, os.ErrNotExist) {
+				return rollback(errors.Join(statErr, fmt.Errorf("native workload %q appeared during build", filepath.Base(file.target))))
+			}
+			continue
+		}
+		current, statErr := os.Lstat(file.target)
+		if statErr != nil || !current.Mode().IsRegular() || !os.SameFile(current, file.oldInfo) {
+			return rollback(errors.Join(statErr, fmt.Errorf("native workload %q changed before publication", filepath.Base(file.target))))
+		}
+		file.backup = filepath.Join(backupDir, filepath.Base(file.target))
+		if err := rename(file.target, file.backup); err != nil {
+			return rollback(err)
+		}
+		file.backedUp = true
+		moved, statErr := os.Lstat(file.backup)
+		if statErr != nil || !moved.Mode().IsRegular() || !os.SameFile(moved, file.oldInfo) {
+			return rollback(errors.Join(statErr, fmt.Errorf("native workload %q changed while backed up", filepath.Base(file.target))))
+		}
+	}
+	for index := range files {
+		file := &files[index]
+		if _, statErr := os.Lstat(file.target); !errors.Is(statErr, os.ErrNotExist) {
+			return rollback(errors.Join(statErr, fmt.Errorf("native workload target %q is not empty", filepath.Base(file.target))))
+		}
+		if err := rename(file.temporary, file.target); err != nil {
+			return rollback(err)
+		}
+		file.published = true
+		current, statErr := os.Lstat(file.target)
+		if statErr != nil || !current.Mode().IsRegular() || !os.SameFile(current, file.newInfo) {
+			return rollback(errors.Join(statErr, fmt.Errorf("native workload %q changed during publication", filepath.Base(file.target))))
+		}
+	}
+	for index := range files {
+		file := &files[index]
+		if !file.backedUp {
+			continue
+		}
+		current, statErr := os.Lstat(file.backup)
+		if statErr != nil || !current.Mode().IsRegular() || !os.SameFile(current, file.oldInfo) {
+			return errors.Join(statErr, fmt.Errorf("native workload backup %q changed identity", filepath.Base(file.backup)))
+		}
+		if err := os.Remove(file.backup); err != nil {
 			return err
+		}
+	}
+	if err := os.Remove(backupDir); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateNativeWorkloads(binDir string) error {
+	for _, name := range nativeWorkloadNames {
+		if err := nativebin.ValidateMachOExecutable(filepath.Join(binDir, name), runtime.GOARCH, version.MinimumMacOS); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
 	return nil
@@ -928,13 +1380,6 @@ func stringsMap(s string) string {
 	}
 	return string(out)
 }
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
-}
-
 func mathMin(a, b float64) float64 {
 	if a < b {
 		return a
