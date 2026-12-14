@@ -5,6 +5,8 @@ All notable changes to Mac Power Lab are documented here. Detailed historical no
 ## [Unreleased]
 
 ### Fixed
+- Rejected unsupported memory allocations before launch and in the native memory workload. Requests below 128 MiB no longer expand to automatic sizing.
+- Validated every benchmark phase before monitor startup. Invalid API requests now return HTTP 400 without replacing previous progress.
 - CPU and GPU workloads now exit nonzero when worker creation or a Metal command fails. The GPU completion count excludes failed commands.
 - Kept benchmark ownership through delayed workload cleanup. Stop callers can time out while progress continues to show the pending cleanup.
 - Kept the session open for terminal benchmark recording during orderly CLI and API shutdown, including live-only sessions. Recording failures now remain visible alongside cancellation.

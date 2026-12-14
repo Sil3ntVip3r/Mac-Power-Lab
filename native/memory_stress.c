@@ -1,3 +1,5 @@
+#include <errno.h>
+#include <math.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -42,29 +44,48 @@ int main(int argc, char **argv) {
     uint64_t mb = default_mb;
 
     if (argc > 1) {
-        seconds = atof(argv[1]);
-        if (seconds <= 0) seconds = 300.0;
+        char *end;
+        errno = 0;
+        double value = strtod(argv[1], &end);
+        if (errno || end == argv[1] || *end || !isfinite(value) ||
+            (value != 0 && (value < 1 || value > 86400))) {
+            fprintf(stderr, "Duration must be zero or 1 to 86400 seconds.\n");
+            return 1;
+        }
+        if (value != 0) seconds = value;
     }
 
     if (argc > 2) {
-        uint64_t requested = strtoull(argv[2], NULL, 10);
-        if (requested >= 128) mb = requested;
+        char *end;
+        errno = 0;
+        unsigned long long requested = strtoull(argv[2], &end, 10);
+        if (argv[2][0] < '0' || argv[2][0] > '9' || errno || *end ||
+            (requested != 0 && (requested < 128 || requested > 262144))) {
+            fprintf(stderr, "Memory must be zero or 128 to 262144 MiB.\n");
+            return 1;
+        }
+        if (requested != 0) mb = requested;
     }
 
-    uint64_t bytes = mb * 1024ULL * 1024ULL;
+    const size_t mib = 1024 * 1024;
+    if (mb > SIZE_MAX / mib) {
+        fprintf(stderr, "Memory byte count exceeds addressable size.\n");
+        return 1;
+    }
+    size_t bytes = (size_t)mb * mib;
 
     printf("Memory bandwidth stress - no disk writes\n");
-    printf("Memory block: %llu MB\n", (unsigned long long)mb);
+    printf("Memory block: %llu MiB\n", (unsigned long long)mb);
     printf("Duration: %.0f seconds\n", seconds);
     printf("Press Ctrl+C to stop early.\n");
 
     uint8_t *buf = NULL;
-    if (posix_memalign((void **)&buf, 4096, (size_t)bytes) != 0 || !buf) {
+    if (posix_memalign((void **)&buf, 4096, bytes) != 0 || !buf) {
         fprintf(stderr, "Could not allocate memory block.\n");
         return 1;
     }
 
-    memset(buf, 0xA5, (size_t)bytes);
+    memset(buf, 0xA5, bytes);
 
     double end = now_seconds() + seconds;
     double last_report = now_seconds();

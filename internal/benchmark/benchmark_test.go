@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -42,7 +44,7 @@ func TestCatalogPlansAreValid(t *testing.T) {
 			t.Fatalf("%s has no phases", definition.ID)
 		}
 		for _, phase := range plan.Phases {
-			if err := validatePhase(phase); err != nil {
+			if err := validatePhase(phase, Options{}); err != nil {
 				t.Fatalf("%s: %v", definition.ID, err)
 			}
 		}
@@ -87,7 +89,7 @@ func TestCustomPlanArbitraryComponents(t *testing.T) {
 	if workload.Kind != "combined" || len(workload.Components) != 2 || workload.MemoryMB != 8192 {
 		t.Fatalf("workload=%+v", workload)
 	}
-	if err := validatePhase(workload); err != nil {
+	if err := validatePhase(workload, Options{}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -926,5 +928,127 @@ func TestLifecycleRecordingFailureAfterSuccessfulWorker(t *testing.T) {
 	plan := Plan{Name: "test", Phases: []Phase{{Name: "first", Kind: "idle", Duration: time.Second}}}
 	if err := c.Run(ctx, plan, Options{}); !errors.Is(err, context.Canceled) || !errors.Is(err, failure) || len(m.runs) != 1 {
 		t.Fatalf("lost terminal failure: %v %+v", err, m.runs)
+	}
+}
+
+func TestAdmissionMemory(t *testing.T) {
+	for _, tc := range []struct {
+		mb    int
+		valid bool
+	}{
+		{-1, false}, {0, true}, {1, false}, {64, false}, {127, false}, {128, true}, {4096, true}, {262144, true}, {262145, false},
+	} {
+		for _, id := range []string{"memory", "mixed", "extreme", "quick", "thermal"} {
+			plan, err := PlanByID(id, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := ValidatePlan(plan, Options{MemoryMB: tc.mb}); (err == nil) != tc.valid {
+				t.Errorf("%s inherited %d: %v", id, tc.mb, err)
+			}
+		}
+		for _, cpu := range []bool{true, false} {
+			_, err := CustomPlan(CustomSpec{Memory: true, CPU: cpu, MemoryMB: tc.mb, WorkloadDuration: time.Second})
+			if (err == nil) != tc.valid {
+				t.Errorf("custom cpu=%t mb=%d: %v", cpu, tc.mb, err)
+			}
+		}
+		p := MemoryPlan(1500 * time.Millisecond).Phases[0]
+		for _, explicit := range []bool{false, true} {
+			opts := Options{MemoryMB: tc.mb}
+			if explicit {
+				p.MemoryMB, opts.MemoryMB = tc.mb, 0
+			}
+			cmds, err := workloadCommands(p, opts)
+			if (err == nil) != tc.valid {
+				t.Errorf("explicit=%t mb=%d: %v", explicit, tc.mb, err)
+			}
+			if tc.valid && err == nil {
+				want := "bin/native/memory_stress 1.5"
+				if tc.mb != 0 {
+					want += " " + strconv.Itoa(tc.mb)
+				}
+				if len(cmds) != 1 || strings.Join(cmds[0], " ") != want {
+					t.Errorf("commands %v want %s", cmds, want)
+				}
+			}
+		}
+	}
+	plan := MemoryPlan(time.Second)
+	plan.Phases[0].MemoryMB = 128
+	opts := Options{MemoryMB: 64}
+	cmds, err := workloadCommands(plan.Phases[0], opts)
+	if err != nil || ValidatePlan(plan, opts) != nil || cmds[0][2] != "128" {
+		t.Fatalf("override: %v %v", cmds, err)
+	}
+	for _, plan := range []Plan{CPUPlan(time.Second), IdlePlan(time.Second), GPUPlan(time.Second, "normal")} {
+		plan.Phases[0].MemoryMB = 64
+		if err := ValidatePlan(plan, Options{MemoryMB: -1}); err != nil {
+			t.Error(err)
+		}
+	}
+	if _, err := CustomPlan(CustomSpec{CPU: true, MemoryMB: 64, WorkloadDuration: time.Second}); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestAdmissionController(t *testing.T) {
+	m := &fakeMonitor{sample: &model.PowerSample{}, dir: t.TempDir()}
+	builds, workloads := 0, 0
+	deps := testControllerDependencies(func(context.Context, string, Phase, Options) error { workloads++; return nil })
+	deps.buildNative = func(context.Context, string, string) error { builds++; return nil }
+	c := newController(m, deps)
+	if err := c.Run(context.Background(), CPUPlan(time.Second), Options{}); err != nil {
+		t.Fatal(err)
+	}
+	before := c.Progress()
+	if before.Status != "complete" {
+		t.Fatal(before)
+	}
+	for _, p := range []Phase{
+		{Kind: "unknown", Duration: time.Second},
+		{Kind: "idle", Duration: time.Second, Components: []string{"cpu"}},
+		{Kind: "combined", Duration: time.Second, Components: []string{"cpu"}},
+		{Kind: "combined", Duration: time.Second, Components: []string{"cpu", "cpu"}},
+		{Kind: "combined", Duration: time.Second, Components: []string{"cpu", "other"}},
+		{Kind: "gpu", Duration: time.Second, Profile: "bad"},
+		{Kind: "gpu", Duration: time.Second},
+		{Kind: "memory", Duration: time.Second},
+		{Kind: "extreme", Duration: time.Second},
+		{Kind: "idle", Duration: 500 * time.Millisecond},
+	} {
+		p.Name = "invalid"
+		plan := CPUPlan(time.Second)
+		plan.Phases = append(plan.Phases, p)
+		if err := c.Run(context.Background(), plan, Options{MemoryMB: 64, GPUProfile: "bad"}); err == nil {
+			t.Errorf("accepted %+v", p)
+		}
+	}
+	if builds != 1 || workloads != 1 || len(m.runs) != 2 || !reflect.DeepEqual(before, c.Progress()) {
+		t.Fatalf("builds=%d workloads=%d records=%d progress=%+v", builds, workloads, len(m.runs), c.Progress())
+	}
+}
+
+func TestAdmissionDurations(t *testing.T) {
+	for _, d := range []time.Duration{-1, 500 * time.Millisecond, 24*time.Hour + 1} {
+		if _, err := PlanByID("cpu", d); err == nil {
+			t.Errorf("accepted %s", d)
+		}
+	}
+	for _, d := range []time.Duration{0, time.Second, 1500 * time.Millisecond, 24 * time.Hour} {
+		plan, err := PlanByID("cpu", d)
+		if d == 0 {
+			d = 5 * time.Minute
+		}
+		if err != nil || plan.Phases[0].Duration != d {
+			t.Fatalf("duration %v: %+v %v", d, plan, err)
+		}
+	}
+	for _, spec := range []CustomSpec{{BaselineDuration: time.Millisecond}, {CooldownDuration: time.Millisecond}} {
+		spec.CPU = true
+		spec.WorkloadDuration = time.Second
+		if _, err := CustomPlan(spec); err == nil {
+			t.Errorf("accepted %+v", spec)
+		}
 	}
 }

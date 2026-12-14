@@ -300,6 +300,9 @@ func phaseDescription(phase Phase) string {
 
 // PlanByID builds a validated preset and applies a supported duration override.
 func PlanByID(id string, duration time.Duration) (Plan, error) {
+	if duration != 0 && (duration < time.Second || duration > 24*time.Hour) {
+		return Plan{}, errors.New("duration must be zero or between 1 second and 24 hours")
+	}
 	switch id {
 	case "quick":
 		return QuickPlan(), nil
@@ -329,7 +332,7 @@ func PlanByID(id string, duration time.Duration) (Plan, error) {
 }
 
 func defaultDuration(value, fallback time.Duration) time.Duration {
-	if value <= 0 {
+	if value == 0 {
 		return fallback
 	}
 	return value
@@ -382,7 +385,7 @@ func AppAuditPlan(duration time.Duration) Plan {
 }
 
 func ThermalPlan(stressDuration time.Duration) Plan {
-	if stressDuration <= 0 {
+	if stressDuration == 0 {
 		stressDuration = 10 * time.Minute
 	}
 	cooldown := stressDuration / 2
@@ -419,14 +422,11 @@ func CustomPlan(spec CustomSpec) (Plan, error) {
 	if spec.CooldownDuration < 0 || spec.CooldownDuration > time.Hour {
 		return Plan{}, errors.New("custom cooldown duration must be between 0 and 1 hour")
 	}
-	if spec.MemoryMB < 0 || spec.MemoryMB > 262144 {
-		return Plan{}, errors.New("custom memory allocation must be between 0 and 262144 MB")
-	}
 	profile := spec.GPUProfile
 	if profile == "" {
 		profile = "high"
 	}
-	if profile != "normal" && profile != "high" && profile != "extreme" {
+	if !validGPUProfile(profile) {
 		return Plan{}, errors.New("GPU profile must be normal, high, or extreme")
 	}
 
@@ -475,5 +475,9 @@ func CustomPlan(spec CustomSpec) (Plan, error) {
 	if spec.CooldownDuration > 0 {
 		phases = append(phases, Phase{Name: "Custom cooldown", Kind: "idle", Duration: spec.CooldownDuration})
 	}
-	return Plan{Name: "custom", RequiredPowerSource: required, Phases: phases}, nil
+	plan := Plan{Name: "custom", RequiredPowerSource: required, Phases: phases}
+	if err := ValidatePlan(plan, Options{}); err != nil {
+		return Plan{}, err
+	}
+	return plan, nil
 }

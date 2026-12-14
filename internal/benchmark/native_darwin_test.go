@@ -261,3 +261,36 @@ func TestNativeWorkloadStatus(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryAdmissionNative(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	bin := t.TempDir() + "/fake"
+	if out, err := exec.CommandContext(ctx, "/usr/bin/clang", "-I../../native", "testdata/memory.c", "-o", bin).CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	for _, seconds := range []string{"-1", "0.5", "1s", "NaN", "inf", "1e999", "86401"} {
+		cmd := exec.CommandContext(ctx, bin, seconds, "128")
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 || strings.Contains(string(out), "allocation=") {
+			t.Errorf("invalid seconds %q: %v %s", seconds, err, out)
+		}
+	}
+	for _, arg := range []string{"64", "1", "127", "-1", "-0", "", "128x", " 128", "128.5", "262145", "17592186044416", "18446744073709551616"} {
+		cmd := exec.CommandContext(ctx, bin, "1", arg)
+		out, err := cmd.CombinedOutput()
+		if err == nil || cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 || strings.Contains(string(out), "allocation=") {
+			t.Errorf("invalid %q: %v %s", arg, err, out)
+		}
+	}
+	for arg, want := range map[string]string{"0": "2147483648", "128": "134217728", "4096": "4294967296", "262144": "274877906944", "": "2147483648"} {
+		args := []string{"1.5"}
+		if arg != "" {
+			args = append(args, arg)
+		}
+		out, err := exec.CommandContext(ctx, bin, args...).CombinedOutput()
+		if err != nil || !strings.Contains(string(out), "allocation="+want+"\n") {
+			t.Errorf("%q: %v %s", arg, err, out)
+		}
+	}
+}

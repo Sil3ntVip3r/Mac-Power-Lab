@@ -174,7 +174,7 @@ func ACPlan() Plan {
 }
 
 func ExtremePlan(d time.Duration) Plan {
-	if d <= 0 {
+	if d == 0 {
 		d = 15 * time.Minute
 	}
 	return Plan{
@@ -199,16 +199,8 @@ func (c *Controller) Run(ctx context.Context, plan Plan, opts Options) (runErr e
 	if c.manager == nil {
 		return errors.New("benchmark requires a running monitor")
 	}
-	if strings.TrimSpace(plan.Name) == "" {
-		return errors.New("benchmark plan name is required")
-	}
-	if len(plan.Phases) == 0 {
-		return errors.New("benchmark plan has no phases")
-	}
-	for index, phase := range plan.Phases {
-		if err := validatePhase(phase); err != nil {
-			return fmt.Errorf("validate phase %d (%s): %w", index+1, phase.Name, err)
-		}
+	if err := ValidatePlan(plan, opts); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -513,17 +505,40 @@ func clonePriorityPointer(value *model.BenchmarkPriorityObservation) *model.Benc
 	return &copyValue
 }
 
-func validatePhase(p Phase) error {
+// MaxMemoryMB is an argument limit in MiB, independent of installed RAM.
+const MaxMemoryMB = 262144
+
+// ValidatePlan checks every phase and its effective arguments without starting work.
+func ValidatePlan(plan Plan, opts Options) error {
+	if strings.TrimSpace(plan.Name) == "" {
+		return errors.New("benchmark plan name is required")
+	}
+	if len(plan.Phases) == 0 {
+		return errors.New("benchmark plan has no phases")
+	}
+	for index, phase := range plan.Phases {
+		if err := validatePhase(phase, opts); err != nil {
+			return fmt.Errorf("validate phase %d (%s): %w", index+1, phase.Name, err)
+		}
+	}
+	return nil
+}
+
+func validGPUProfile(profile string) bool {
+	return profile == "normal" || profile == "high" || profile == "extreme"
+}
+
+func validatePhase(p Phase, opts Options) error {
 	if strings.TrimSpace(p.Name) == "" {
 		return errors.New("phase name is required")
 	}
 	if p.Duration < time.Second || p.Duration > 24*time.Hour {
 		return fmt.Errorf("invalid phase duration: %s", p.Duration)
 	}
-	if p.MemoryMB < 0 || p.MemoryMB > 262144 {
-		return fmt.Errorf("invalid phase memory allocation: %d MB", p.MemoryMB)
+	if p.MemoryMB < 0 || p.MemoryMB > MaxMemoryMB {
+		return fmt.Errorf("invalid phase memory allocation: %d MiB", p.MemoryMB)
 	}
-	if p.Profile != "" && p.Profile != "normal" && p.Profile != "high" && p.Profile != "extreme" {
+	if p.Profile != "" && !validGPUProfile(p.Profile) {
 		return fmt.Errorf("unsupported GPU profile %q", p.Profile)
 	}
 
@@ -551,7 +566,8 @@ func validatePhase(p Phase) error {
 	if p.Kind == "idle" && len(p.Components) > 0 {
 		return errors.New("idle phase cannot define workload components")
 	}
-	return nil
+	_, err := workloadCommands(p, opts)
+	return err
 }
 
 func runWorkload(
@@ -600,7 +616,7 @@ func workloadCommands(phase Phase, opts Options) ([][]string, error) {
 	}
 	seconds := strconv.FormatFloat(phase.Duration.Seconds(), 'f', -1, 64)
 	memory := phase.MemoryMB
-	if memory <= 0 {
+	if memory == 0 {
 		memory = opts.MemoryMB
 	}
 	profile := phase.Profile
@@ -634,8 +650,14 @@ func workloadCommands(phase Phase, opts Options) ([][]string, error) {
 		case "cpu":
 			commands = append(commands, []string{filepath.Join(bin, "cpu_stress"), seconds})
 		case "gpu":
+			if !validGPUProfile(profile) {
+				return nil, fmt.Errorf("unsupported GPU profile %q", profile)
+			}
 			commands = append(commands, []string{filepath.Join(bin, "gpu_stress"), seconds, profile})
 		case "memory":
+			if memory != 0 && (memory < 128 || memory > MaxMemoryMB) {
+				return nil, fmt.Errorf("memory allocation must be zero or 128–%d MiB", MaxMemoryMB)
+			}
 			args := []string{filepath.Join(bin, "memory_stress"), seconds}
 			if memory > 0 {
 				args = append(args, strconv.Itoa(memory))

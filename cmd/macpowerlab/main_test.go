@@ -409,3 +409,20 @@ func TestLifecycleCLISignalDuringStart(t *testing.T) {
 		t.Fatalf("startup: %v", err)
 	}
 }
+
+func TestAdmissionDurationFlag(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		want    time.Duration
+		invalid bool
+	}{
+		{"0", 0, false}, {"0.0s", 0, false}, {"1.5s", 1500 * time.Millisecond, false}, {"0.1ns", 0, true}, {"-0.1ns", 0, true}, {"999999999999h", 0, true},
+	} {
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		d := benchmarkDurationFlag(fs, "duration", "test")
+		err := fs.Set("duration", tc.raw)
+		if (err != nil) != tc.invalid || *d != tc.want {
+			t.Errorf("%q: %v %v", tc.raw, *d, err)
+		}
+	}
+}

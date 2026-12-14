@@ -107,6 +107,24 @@ Portable source archives keep prebuilt commands under architecture-qualified pat
 ```
 
 
+### Benchmark arguments
+
+Omit a preset duration or use zero for its default. Explicit durations must
+be 1–86400 seconds, including fractional values such as 1.5 seconds. Custom
+baseline and cooldown phases use zero to skip or 1–3600 seconds each.
+Custom CLI workloads default to five minutes. The API requires an explicit
+custom `workload_seconds`.
+
+For memory workloads, `--memory-mb` and custom JSON `memory_mb` use MiB.
+Zero selects automatic sizing (one quarter of physical RAM, rounded down
+to whole MiB and limited to 512–24576 MiB). Explicit values must be
+128–262144 MiB. The upper limit only validates the argument. Choose an
+allocation appropriate for available memory.
+
+`POST /benchmark/start` returns HTTP 400 for invalid plans before starting
+a monitor or reserving a run. Prior progress remains available. Hardware
+availability and workload startup can still fail after acceptance.
+
 ## Cumulative report snapshots
 
 Generating a report does not stop monitoring and does not overwrite an earlier report. Each request flushes the current session, captures a consistent data boundary, and writes a timestamped HTML, Markdown, and JSON report under the session's `reports/` directory. A report created at 10 minutes contains the first 10 minutes; later reports contain all data from session start through their own generation time.

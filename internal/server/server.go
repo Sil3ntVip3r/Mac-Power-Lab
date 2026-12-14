@@ -580,6 +580,18 @@ func (e *Engine) startPlan(ctx context.Context, plan benchmark.Plan) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	e.mu.RLock()
+	cfg := e.cfg
+	e.mu.RUnlock()
+	opts := benchmark.Options{
+		NativeDir:   cfg.NativeDir,
+		BinDir:      cfg.NativeBinDir,
+		GPUProfile:  "high",
+		ProcessNice: cfg.Runtime.ProcessNice,
+	}
+	if err := benchmark.ValidatePlan(plan, opts); err != nil {
+		return err
+	}
 	if err := e.startMonitorLocked(ctx); err != nil {
 		return err
 	}
@@ -589,7 +601,6 @@ func (e *Engine) startPlan(ctx context.Context, plan benchmark.Plan) error {
 		return errors.New("benchmark already running")
 	}
 	controller := e.bench
-	cfg := e.cfg
 	root := e.rootCtx
 	if root == nil {
 		root = ctx
@@ -606,16 +617,7 @@ func (e *Engine) startPlan(ctx context.Context, plan benchmark.Plan) error {
 	e.mu.Unlock()
 
 	go func() {
-		err := controller.Run(
-			benchmarkCtx,
-			plan,
-			benchmark.Options{
-				NativeDir:   cfg.NativeDir,
-				BinDir:      cfg.NativeBinDir,
-				GPUProfile:  "high",
-				ProcessNice: cfg.Runtime.ProcessNice,
-			},
-		)
+		err := controller.Run(benchmarkCtx, plan, opts)
 		e.mu.Lock()
 		if e.run == run {
 			e.run = nil
@@ -836,18 +838,17 @@ type CustomBenchmarkRequest struct {
 	CooldownSeconds     float64 `json:"cooldown_seconds"`
 }
 
+// Check before conversion so tiny positive inputs cannot turn into zero defaults.
+func validOptionalSeconds(seconds, maximum float64) bool {
+	return seconds == 0 || (seconds >= 1 && seconds <= maximum)
+}
+
 func (r CustomBenchmarkRequest) spec() (benchmark.CustomSpec, error) {
-	for name, value := range map[string]float64{
-		"workload_seconds": r.WorkloadSeconds,
-		"baseline_seconds": r.BaselineSeconds,
-		"cooldown_seconds": r.CooldownSeconds,
-	} {
-		if value < 0 || value > 86400 {
-			return benchmark.CustomSpec{}, fmt.Errorf("%s must be between 0 and 86400", name)
-		}
+	if !(r.WorkloadSeconds >= 1 && r.WorkloadSeconds <= 86400) {
+		return benchmark.CustomSpec{}, errors.New("workload_seconds must be between 1 and 86400")
 	}
-	if r.WorkloadSeconds < 1 {
-		return benchmark.CustomSpec{}, errors.New("workload_seconds must be at least 1")
+	if !validOptionalSeconds(r.BaselineSeconds, 3600) || !validOptionalSeconds(r.CooldownSeconds, 3600) {
+		return benchmark.CustomSpec{}, errors.New("baseline_seconds and cooldown_seconds must be zero or between 1 and 3600")
 	}
 	return benchmark.CustomSpec{
 		DisplayName:         r.DisplayName,
@@ -861,6 +862,87 @@ func (r CustomBenchmarkRequest) spec() (benchmark.CustomSpec, error) {
 		BaselineDuration:    time.Duration(r.BaselineSeconds * float64(time.Second)),
 		CooldownDuration:    time.Duration(r.CooldownSeconds * float64(time.Second)),
 	}, nil
+}
+
+// benchmarkSeconds retains access to the JSON token when float64 rounds to zero.
+type benchmarkSeconds float64
+
+func (s *benchmarkSeconds) UnmarshalJSON(token []byte) error {
+	if err := json.Unmarshal(token, (*float64)(s)); err != nil {
+		return err
+	}
+	if *s == 0 {
+		// Only the significand determines whether the number is exactly zero.
+		if i := bytes.IndexAny(token, "eE"); i >= 0 {
+			token = token[:i]
+		}
+		if bytes.ContainsAny(token, "123456789") {
+			return errors.New("nonzero benchmark duration underflows float64")
+		}
+	}
+	return nil
+}
+
+func (engine *Engine) handleBenchmarkStart(w http.ResponseWriter, r *http.Request) {
+	// Shadow only duration fields at the HTTP boundary. Keep the public
+	// request types and strict decoding of all other fields unchanged.
+	var wire struct {
+		Name            string           `json:"name"`
+		DurationSeconds benchmarkSeconds `json:"duration_seconds"`
+		Custom          *struct {
+			CustomBenchmarkRequest
+			WorkloadSeconds benchmarkSeconds `json:"workload_seconds"`
+			BaselineSeconds benchmarkSeconds `json:"baseline_seconds"`
+			CooldownSeconds benchmarkSeconds `json:"cooldown_seconds"`
+		} `json:"custom"`
+	}
+	if err := decodeJSON(w, r, &wire); err != nil {
+		return
+	}
+	request := BenchmarkStartRequest{Name: wire.Name, DurationSeconds: float64(wire.DurationSeconds)}
+	if c := wire.Custom; c != nil {
+		request.Custom = &c.CustomBenchmarkRequest
+		request.Custom.WorkloadSeconds = float64(c.WorkloadSeconds)
+		request.Custom.BaselineSeconds = float64(c.BaselineSeconds)
+		request.Custom.CooldownSeconds = float64(c.CooldownSeconds)
+	}
+	if request.Name == "" {
+		http.Error(w, "benchmark name required", http.StatusBadRequest)
+		return
+	}
+	if !validOptionalSeconds(request.DurationSeconds, 86400) {
+		http.Error(w, "duration_seconds must be zero or between 1 and 86400", http.StatusBadRequest)
+		return
+	}
+
+	var startErr error
+	if request.Name == "custom" {
+		if request.Custom == nil {
+			http.Error(w, "custom benchmark configuration required", http.StatusBadRequest)
+			return
+		}
+		spec, err := request.Custom.spec()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		startErr = engine.StartCustomBenchmark(r.Context(), spec)
+	} else {
+		if request.Custom != nil {
+			http.Error(w, "custom configuration is only valid for the custom benchmark", http.StatusBadRequest)
+			return
+		}
+		startErr = engine.StartBenchmark(
+			r.Context(),
+			request.Name,
+			time.Duration(request.DurationSeconds*float64(time.Second)),
+		)
+	}
+	if startErr != nil {
+		http.Error(w, startErr.Error(), http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, engine.Status())
 }
 
 // Serve starts a local-only HTTP server and writes a private auth token file.
@@ -1005,49 +1087,7 @@ func Serve(ctx context.Context, addr, tokenFile string, engine *Engine, autoMoni
 		}
 		writeJSON(w, http.StatusOK, engine.Status())
 	}))
-	mux.HandleFunc("POST /benchmark/start", auth(func(w http.ResponseWriter, r *http.Request) {
-		var request BenchmarkStartRequest
-		if err := decodeJSON(w, r, &request); err != nil {
-			return
-		}
-		if request.Name == "" {
-			http.Error(w, "benchmark name required", http.StatusBadRequest)
-			return
-		}
-		if request.DurationSeconds < 0 || request.DurationSeconds > 86400 {
-			http.Error(w, "duration_seconds must be between 0 and 86400", http.StatusBadRequest)
-			return
-		}
-
-		var startErr error
-		if request.Name == "custom" {
-			if request.Custom == nil {
-				http.Error(w, "custom benchmark configuration required", http.StatusBadRequest)
-				return
-			}
-			spec, err := request.Custom.spec()
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			startErr = engine.StartCustomBenchmark(r.Context(), spec)
-		} else {
-			if request.Custom != nil {
-				http.Error(w, "custom configuration is only valid for the custom benchmark", http.StatusBadRequest)
-				return
-			}
-			startErr = engine.StartBenchmark(
-				r.Context(),
-				request.Name,
-				time.Duration(request.DurationSeconds*float64(time.Second)),
-			)
-		}
-		if startErr != nil {
-			http.Error(w, startErr.Error(), http.StatusBadRequest)
-			return
-		}
-		writeJSON(w, http.StatusOK, engine.Status())
-	}))
+	mux.HandleFunc("POST /benchmark/start", auth(engine.handleBenchmarkStart))
 	mux.HandleFunc("POST /benchmark/stop", auth(func(w http.ResponseWriter, r *http.Request) {
 		stopCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()

@@ -381,6 +381,23 @@ func runApps(args []string) error {
 	return nil
 }
 
+// benchmarkDurationFlag keeps zero as a sentinel only for explicit zero values.
+func benchmarkDurationFlag(fs *flag.FlagSet, name, usage string) *time.Duration {
+	var duration time.Duration
+	fs.Func(name, usage, func(raw string) error {
+		value, err := time.ParseDuration(raw)
+		if err != nil {
+			return err
+		}
+		if value == 0 && strings.ContainsAny(raw, "123456789") {
+			return errors.New("nonzero duration is below nanosecond precision")
+		}
+		duration = value
+		return nil
+	})
+	return &duration
+}
+
 func runBenchmark(args []string) error {
 	if len(args) == 0 {
 		return errors.New("benchmark requires a preset name, custom, or list")
@@ -406,16 +423,16 @@ func runBenchmark(args []string) error {
 	}
 	fs := flag.NewFlagSet("benchmark "+kind, flag.ContinueOnError)
 	bindings := commonFlags(fs, &cfg)
-	duration := fs.Duration("duration", 0, "preset duration override or custom workload duration")
-	memoryMB := fs.Int("memory-mb", 0, "memory stress allocation in MB; zero uses native default")
+	duration := benchmarkDurationFlag(fs, "duration", "preset duration override or custom workload duration")
+	memoryMB := fs.Int("memory-mb", 0, "memory stress allocation in MiB (128–262144); zero uses native default")
 	profile := fs.String("gpu-profile", "high", "GPU profile: normal, high, extreme")
 	pack := fs.Bool("pack", true, "create compressed session archive after benchmark")
 
 	customCPU := fs.Bool("cpu", false, "custom mode: include CPU stress")
 	customGPU := fs.Bool("gpu", false, "custom mode: include GPU stress")
 	customMemory := fs.Bool("memory", false, "custom mode: include memory stress")
-	customBaseline := fs.Duration("baseline", 0, "custom mode: optional idle baseline duration")
-	customCooldown := fs.Duration("cooldown", 0, "custom mode: optional cooldown duration")
+	customBaseline := benchmarkDurationFlag(fs, "baseline", "custom mode: optional idle baseline duration")
+	customCooldown := benchmarkDurationFlag(fs, "cooldown", "custom mode: optional cooldown duration")
 	customPower := fs.String("power-source", "any", "custom mode: any, battery, or ac")
 	customName := fs.String("name", "Custom workload", "custom mode display name")
 
@@ -428,7 +445,7 @@ func runBenchmark(args []string) error {
 	if *duration < 0 || *duration > 24*time.Hour {
 		return errors.New("duration must be between 0 and 24h")
 	}
-	if *memoryMB < 0 || *memoryMB > 262144 {
+	if *memoryMB < 0 || *memoryMB > benchmark.MaxMemoryMB {
 		return errors.New("memory-mb must be between 0 and 262144")
 	}
 	if *profile != "normal" && *profile != "high" && *profile != "extreme" {
@@ -466,6 +483,11 @@ func runBenchmark(args []string) error {
 		return err
 	}
 
+	options := benchmarkCLIOptions(fs, cfg, projectRoot(), *memoryMB, *profile)
+	if err := benchmark.ValidatePlan(plan, options); err != nil {
+		return err
+	}
+
 	ctx, cancel := signalContext()
 	defer cancel()
 	if err := ensureSudoContext(ctx, true); err != nil {
@@ -486,7 +508,6 @@ func runBenchmark(args []string) error {
 	}
 	defer stopMonitor()
 	controller := benchmark.New(m)
-	options := benchmarkCLIOptions(fs, cfg, projectRoot(), *memoryMB, *profile)
 
 	tuiDone := make(chan error, 1)
 	go func() { tuiDone <- tui.Run(monitorCtx, m, controller, !cfg.NoColor) }()
